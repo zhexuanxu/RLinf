@@ -99,6 +99,7 @@ rollout
     cuda_graph_max_bs: 128
 
     sglang:
+      backend_type: engine   # [engine, server]
       attention_backend: triton   # [flashinfer, triton]
       decode_log_interval: 500000
       use_torch_compile: False
@@ -148,6 +149,8 @@ rollout
      - 最大并发解码请求数。
    * - ``rollout.cuda_graph_max_bs``
      - 可使用 CUDA 图的最大批大小。
+   * - ``rollout.sync_mtp``
+     - 由 ``actor.model.load_mtp`` 自动推导的内部布尔值（不要在 ``rollout`` 下手动配置）：为 ``false`` 时，actor 权重同步不覆盖 MTP draft 参数。
 
 **SGLang 后端（``rollout.sglang``）：**
 
@@ -157,6 +160,8 @@ rollout
 
    * - 参数
      - 说明
+   * - ``rollout.sglang.backend_type``
+     - rollout 运行模式：\ ``engine``\ （进程内引擎，默认）或 ``server``\ （独立 HTTP 子进程）。
    * - ``rollout.sglang.attention_backend``
      - 注意力内核后端（``flashinfer`` 或 ``triton``）。
    * - ``rollout.sglang.decode_log_interval``
@@ -167,6 +172,39 @@ rollout
      - 可使用 ``torch.compile`` 的最大批大小。
    * - ``rollout.sglang.align_multimodal_inputs``
      - 对齐 SGLang rollout 与 Megatron-Bridge 训练间的图像输入和 token；详见 :ref:`passing-image-inputs`。
+   * - ``rollout.sglang.env``
+     - 注入到 ``server`` 子进程的字符串环境变量（YAML 中数字须加引号，如 ``"1"``\ ）；``session_server.enable`` 为 ``true`` 时禁止设置 ``SGLANG_TIMEOUT_KEEP_ALIVE``\ 。
+   * - ``rollout.sglang.<option>``
+     - 直接透传给 SGLang ``ServerArgs`` 的其他参数，在 ``engine`` 和 ``server`` 模式下均有效，并在启动时按当前 SGLang 版本校验。
+
+投机解码、混合 Mamba 缓存与多模态服务参数会随 SGLang 版本快速迭代，若全部在 RLinf 配置表里重复定义容易滞后。通过 ``rollout.sglang`` 直接透传引擎参数与 ``server`` 子进程环境变量，并在启动时校验版本号和冲突字段，既能第一时间使用最新引擎特性，也能在多机分配 GPU 前提前拦截非法配置：
+
+.. code:: yaml
+
+  rollout:
+    sglang:
+      backend_type: server
+      attention_backend: flashinfer
+      # Mamba 混合模型缓存调优（SGLang >= 0.5.19 中 mamba_scheduler_strategy 改名为 mamba_radix_cache_strategy）
+      max_mamba_cache_size: 160
+      mamba_scheduler_strategy: extra_buffer
+      # 投机解码（NEXTN / MTP）
+      speculative_algorithm: NEXTN
+      speculative_eagle_topk: 1
+      speculative_num_steps: 3
+      speculative_num_draft_tokens: 4
+      speculative_attention_mode: decode
+      # 子进程环境变量（仅 server 模式支持）
+      env:
+        SGLANG_MM_PRECOMPUTE_HASH: "1"
+
+以下三类字段不能写在 ``rollout.sglang`` 中，启动时会直接报错：RLinf 运行时托管的字段（如地址、端口、权重加载方式）、顶层 ``rollout`` 已管理的字段（如张量并行度、显存占比、CUDA graph 批大小），以及已安装 SGLang 版本不支持的参数。
+
+在启用权重同步的在线 RL 训练中开启投机解码时，RLinf 会自动执行三项保护：
+
+- 显式配置的投机解码接受阈值必须等于 ``1.0``\ ，保证采样分布无偏。
+- ``rollout.sync_mtp`` 为 ``false``\ （由 ``actor.model.load_mtp: false`` 推导）时，draft（草稿模型）权重从 checkpoint 加载，target（目标模型）权重保持占位初始化等待同步（旧版 SGLang 不支持分离加载时，回退为整体从 checkpoint 加载）。
+- ``rollout.enforce_eager`` 和 ``rollout.sync_mtp`` 均为 ``false`` 时，自动将 draft 权重备份到 CPU，防止显存释放并恢复后未同步的 draft 权重丢失。
 
 **vLLM 后端（``rollout.vllm``）：**
 
@@ -462,7 +500,7 @@ actor
    * - ``actor.model.use_cpu_initialization``
      - 在 CPU 上初始化权重以降低显存峰值。
    * - ``actor.model.lm_head_chunk_size``
-     - 按指定 token 数分块计算 LM head logits 以降低显存峰值（例如 ``256``，``0`` 表示关闭；仅限 Megatron 多轮 Agent 任务）。
+     - 输出层（LM head）分块计算的每块 token 数，用于降低 actor 计算 log-prob 与训练时的显存峰值（设为正整数开启，如 ``256``，或命令行传入 ``++actor.model.lm_head_chunk_size=256``；``0`` 表示关闭）。仅适用于 Megatron RL actor（含单轮推理与多轮 Agent），且要求 ``algorithm.entropy_bonus=0``。
 
 **优化器**
 

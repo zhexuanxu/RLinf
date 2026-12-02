@@ -2025,11 +2025,7 @@ def _source_weights_process(rank, redistribute, init_file):
         restore_source_dp_normalization(
             batch, {"folding_scale": ["group_level"]}, dist.group.WORLD, "cpu"
         )
-        expected = (
-            ([1.0, 1.0, 1.0 / 3] if rank == 0 else [3.0])
-            if redistribute
-            else [1.0] * len(sources)
-        )
+        expected = [2.0 / 3.0] * 3 if rank == 0 else [2.0]
         for row, value in zip(batch["advantages"], expected, strict=True):
             torch.testing.assert_close(row, torch.full_like(row, value))
     finally:
@@ -2041,6 +2037,45 @@ def test_source_dp_loss_weights_survive_uneven_redistribution(tmp_path, redistri
     mp.spawn(
         _source_weights_process,
         args=(redistribute, str(tmp_path / "rendezvous")),
+        nprocs=2,
+        join=True,
+    )
+
+
+def _empty_source_weights_process(rank, init_file):
+    import torch
+
+    from rlinf.algorithms.loss_scales import restore_source_dp_normalization
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=45),
+    )
+    try:
+        sources = [0, 0] if rank == 0 else []
+        batch = {
+            "extra:source_dp": torch.tensor(sources, dtype=torch.long),
+            "advantages": [torch.ones(2) for _ in sources],
+        }
+        restore_source_dp_normalization(
+            batch, {"folding_scale": ["group_level"]}, dist.group.WORLD, "cpu"
+        )
+        if rank == 0:
+            for row in batch["advantages"]:
+                torch.testing.assert_close(row, torch.full_like(row, 0.5))
+        else:
+            assert batch["advantages"] == []
+    finally:
+        dist.destroy_process_group()
+
+
+def test_source_dp_loss_weights_allow_empty_dp_rank(tmp_path):
+    mp.spawn(
+        _empty_source_weights_process,
+        args=(str(tmp_path / "empty-source-dp"),),
         nprocs=2,
         join=True,
     )
@@ -2193,14 +2228,14 @@ class TestMegatronModelConfig:
                 },
                 False,
             ),
-            (False, {"speculative_algorithm": "NEXTN"}, False),
+            (False, {"speculative_algorithm": "NEXTN"}, True),
             (
                 False,
                 {
                     "speculative_algorithm": "EAGLE",
                     "speculative_draft_model_path": "/unused/checkpoint",
                 },
-                False,
+                True,
             ),
             (
                 False,
@@ -2962,7 +2997,11 @@ def test_validate_multimodal_learner_cfg():
             {"agentloop.is_dynamic_rollout_batch": False},
             "is_dynamic_rollout_batch=True",
         ),
-        ({"session_server.enable": True}, "session_server.enable=True"),
+        ({"session_server.enable": True, "session_server.verify_assembly": False}, None),
+        (
+            {"session_server.enable": True, "session_server.verify_assembly": True},
+            "session_server.verify_assembly=True",
+        ),
         ({"critic.use_critic_model": True}, "requires critic to use Megatron"),
         (
             {
@@ -3014,3 +3053,261 @@ def test_http_client_generate_body_encodes_bytes_and_nested_lists():
         base64.b64encode(raw_a).decode("ascii"),
         [base64.b64encode(raw_b).decode("ascii"), "already-encoded"],
     ]
+
+class TestSGLangServerArgsConfig:
+    """CPU-only tests for flat rollout.sglang validation, env resolution, and ServerArgs helpers."""
+
+    @pytest.mark.parametrize(
+        "sglang_options,error_pattern",
+        [
+            ({"host": "0.0.0.0"}, "RLinf-managed field 'host'"),
+            ({"port": 30000}, "RLinf-managed field 'port'"),
+            ({"load_format": "auto"}, "RLinf-managed field 'load_format'"),
+            (
+                {"skip_server_warmup": False},
+                "RLinf-managed field 'skip_server_warmup'",
+            ),
+            ({"tp_size": 4}, "configure 'rollout.tensor_parallel_size' instead"),
+            (
+                {"mem_fraction_static": 0.8},
+                "configure 'rollout.gpu_memory_utilization' instead",
+            ),
+            (
+                {"cuda_graph_max_bs": 64},
+                "configure 'rollout.cuda_graph_max_bs' instead",
+            ),
+            (
+                {"cuda_graph_max_bs_decode": 64},
+                "configure 'rollout.cuda_graph_max_bs' instead",
+            ),
+            (
+                {"enable_torch_compile": True},
+                "configure 'rollout.sglang.use_torch_compile' instead",
+            ),
+            (
+                {"backend_type": "engine", "env": {"SGLANG_MM_PRECOMPUTE_HASH": "1"}},
+                "only supported with rollout.sglang.backend_type='server'",
+            ),
+            (
+                {"backend_type": "server", "env": {"SGLANG_MM_PRECOMPUTE_HASH": 1}},
+                "must be a string",
+            ),
+            (
+                {"backend_type": "server", "env": {"": "1"}},
+                "non-empty strings",
+            ),
+            (
+                {"backend_type": "server", "env": ["SGLANG_MM_PRECOMPUTE_HASH=1"]},
+                "rollout.sglang.env must be a mapping",
+            ),
+        ],
+    )
+    def test_validate_rollout_cfg_rejects_invalid_sglang_options(
+        self, sglang_options, error_pattern
+    ):
+        from omegaconf import OmegaConf
+
+        from rlinf.config import validate_rollout_cfg
+
+        rollout = OmegaConf.create(
+            {
+                "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                "sglang": sglang_options,
+                "return_logprobs": True,
+            }
+        )
+        with pytest.raises(ValueError, match=error_pattern):
+            validate_rollout_cfg(rollout, OmegaConf.create({}))
+
+    def test_validate_rollout_cfg_accepts_flat_sglang_and_embodied_mode(self):
+        from omegaconf import OmegaConf
+
+        from rlinf.config import validate_rollout_cfg
+
+        rollout = OmegaConf.create(
+            {
+                "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                "sglang": {
+                    "backend_type": "server",
+                    "max_mamba_cache_size": 160,
+                    "mamba_radix_cache_strategy": "extra_buffer",
+                    "kv_cache_dtype": "fp8_e4m3",
+                    "env": {"SGLANG_MM_PRECOMPUTE_HASH": "1"},
+                },
+                "return_logprobs": True,
+            }
+        )
+        result = validate_rollout_cfg(rollout, OmegaConf.create({}))
+        assert result.sglang.max_mamba_cache_size == 160
+        assert result.sglang.env.SGLANG_MM_PRECOMPUTE_HASH == "1"
+
+        embodied = OmegaConf.create(
+            {
+                "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                "sglang": {
+                    "serving_mode": "embodied",
+                    "http_timeout_s": 600,
+                    "host": "127.0.0.1",
+                },
+                "return_logprobs": False,
+            }
+        )
+        validate_rollout_cfg(embodied, OmegaConf.create({}))
+
+    def test_resolve_extra_env_and_session_keep_alive_conflict(self):
+        from omegaconf import OmegaConf
+
+        from rlinf.workers.rollout.sglang_server_args import (
+            resolve_extra_env,
+            validate_env,
+        )
+
+        sglang_cfg = OmegaConf.create(
+            {
+                "backend_type": "server",
+                "env": {"SGLANG_MM_PRECOMPUTE_HASH": "1"},
+            }
+        )
+        assert resolve_extra_env(sglang_cfg) == {"SGLANG_MM_PRECOMPUTE_HASH": "1"}
+        assert resolve_extra_env(
+            sglang_cfg, session_server_enabled=True, engine_keep_alive_s=120
+        ) == {
+            "SGLANG_MM_PRECOMPUTE_HASH": "1",
+            "SGLANG_TIMEOUT_KEEP_ALIVE": "120",
+        }
+        assert resolve_extra_env(OmegaConf.create({"backend_type": "server"})) is None
+
+        with pytest.raises(ValueError, match="SGLANG_TIMEOUT_KEEP_ALIVE"):
+            validate_env(
+                {"SGLANG_TIMEOUT_KEEP_ALIVE": "90"},
+                backend_type="server",
+                session_server_enabled=True,
+            )
+
+    def test_get_server_args_fields_and_build_server_args_struct_mode(self):
+        from dataclasses import dataclass
+
+        from rlinf.workers.rollout.sglang_server_args import (
+            build_server_args,
+            get_server_args_fields,
+        )
+
+        @dataclass
+        class _DataclassServerArgs:
+            model_path: str = ""
+            cuda_graph_max_bs: int = 32
+
+        class _StructServerArgs:
+            __struct_fields__ = (
+                "model_path",
+                "dtype",
+                "load_format",
+                "cuda_graph_max_bs_decode",
+                "enable_memory_saver",
+                "speculative_algorithm",
+                "speculative_draft_load_format",
+                "enable_draft_weights_cpu_backup",
+                "max_mamba_cache_size",
+                "log_level",
+            )
+
+        assert get_server_args_fields(_DataclassServerArgs) == {
+            "model_path",
+            "cuda_graph_max_bs",
+        }
+        struct_fields = get_server_args_fields(_StructServerArgs)
+        assert "cuda_graph_max_bs_decode" in struct_fields
+        assert get_server_args_fields(object()) == set()
+
+        result = build_server_args(
+            base_args={
+                "model_path": "/unused",
+                "dtype": "torch.bfloat16",
+                "load_format": "dummy",
+                "enable_memory_saver": True,
+            },
+            cuda_graph_max_bs=32,
+            version_dependent_defaults={"moe_dp_size": 1},
+            sglang_cfg={
+                "backend_type": "server",
+                "speculative_algorithm": "NEXTN",
+                "max_mamba_cache_size": 160,
+                "env": {"SGLANG_MM_PRECOMPUTE_HASH": "1"},
+            },
+            valid_fields=struct_fields,
+            sync_mtp=False,
+            is_rl_weight_sync=True,
+        )
+        assert result["cuda_graph_max_bs_decode"] == 32
+        assert "cuda_graph_max_bs" not in result
+        assert "moe_dp_size" not in result
+        assert "env" not in result
+        assert result["dtype"] == "bfloat16"
+        assert result["load_format"] == "dummy"
+        assert result["speculative_draft_load_format"] == "auto"
+        assert result["enable_draft_weights_cpu_backup"] is True
+        assert result["max_mamba_cache_size"] == 160
+        assert result["log_level"] == "info"
+
+    def test_qwen35_mamba_radix_cache_strategy_disables_no_buffer_default(self):
+        pytest.importorskip("megatron.training")
+        pytest.importorskip("transformers.models.qwen3_5.configuration_qwen3_5")
+        from omegaconf import OmegaConf
+
+        from rlinf.config import validate_megatron_cfg, validate_rollout_cfg
+
+        actor = OmegaConf.create(
+            {
+                "training_backend": "megatron",
+                "megatron": {"mbridge": True, "use_hf_ckpt": True},
+                "optim": {},
+                "lr_sched": {},
+                "model": {
+                    "model_type": "qwen3_5",
+                    "tensor_model_parallel_size": 2,
+                    "precision": "bf16",
+                    "activation": "swiglu",
+                    "normalization": "rmsnorm",
+                    "load_mtp": True,
+                },
+            }
+        )
+        rollout = OmegaConf.create(
+            {
+                "model": {"model_type": "qwen3_5", "model_path": "/unused/checkpoint"},
+                "sglang": {"mamba_radix_cache_strategy": "extra_buffer"},
+                "return_logprobs": True,
+            }
+        )
+        validate_megatron_cfg(actor)
+        result = validate_rollout_cfg(rollout, OmegaConf.create({}), actor)
+        assert result.sglang.disable_radix_cache is False
+
+
+def test_turn_scale_skips_zero_division_when_all_turns_masked():
+    """turn_scale must skip normalization when all turns in a trajectory are masked."""
+    import torch
+
+    from rlinf.algorithms.loss_scales import turn_scale
+
+    batch = {
+        "idx_to_traj": [0, 0, 1],
+        "extra:idx_to_sub_traj": torch.tensor([0, 0, 0], dtype=torch.long),
+        "response_mask": [
+            torch.tensor([0, 0], dtype=torch.bool),
+            torch.tensor([0, 0], dtype=torch.bool),
+            torch.tensor([1, 1], dtype=torch.bool),
+        ],
+        "loss_scales": [
+            torch.tensor([1.0, 1.0]),
+            torch.tensor([1.0, 1.0]),
+            torch.tensor([1.0, 1.0]),
+        ],
+    }
+    ctx = {"folding_scale": ["group_level", "agent_level"]}
+    out = turn_scale(ctx, batch)
+    assert ctx["folding_scale"] == ["group_level", "agent_level", "turn_level"]
+    torch.testing.assert_close(out["loss_scales"][0], torch.tensor([1.0, 1.0]))
+    torch.testing.assert_close(out["loss_scales"][1], torch.tensor([1.0, 1.0]))
+    torch.testing.assert_close(out["loss_scales"][2], torch.tensor([1.0, 1.0]))
+

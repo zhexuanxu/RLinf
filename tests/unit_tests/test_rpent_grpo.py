@@ -21,8 +21,10 @@ import inspect
 import json
 import runpy
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from omegaconf import OmegaConf
@@ -469,13 +471,19 @@ def test_sglang_multimodal_double_retraction_and_idle_pause(monkeypatch) -> None
             self.reqs = [self.reqs[i] for i in keep_indices]
 
     req = Req(
-        "mm-active", "", [1, 2, 3, 4], SamplingParams(max_new_tokens=20), return_logprob=True
+        "mm-active",
+        "",
+        [1, 2, 3, 4],
+        SamplingParams(max_new_tokens=20),
+        return_logprob=True,
     )
     req.output_ids = [10, 11]
     req.output_token_logprobs_val = [-0.2, -0.3]
     req.logprob_start_len = 4
     # Simulate an already-extended M-RoPE tensor from a prior retraction (4 + 2 = 6 cols).
-    mm_item = SimpleNamespace(feature=torch.zeros(2, 4), precomputed_embeddings=None, image_grid_thw=None)
+    mm_item = SimpleNamespace(
+        feature=torch.zeros(2, 4), precomputed_embeddings=None, image_grid_thw=None
+    )
     req.multimodal_inputs = SimpleNamespace(
         mrope_positions=torch.arange(6).unsqueeze(0).expand(3, -1).clone(),
         mm_items=[mm_item],
@@ -513,9 +521,11 @@ def test_sglang_multimodal_double_retraction_and_idle_pause(monkeypatch) -> None
     monkeypatch.setattr(
         _Scheduler,
         "flush_cache",
-        lambda self: not self.waiting_queue
-        and not self.running_batch.reqs
-        and self.chunked_req is None,
+        lambda self: (
+            not self.waiting_queue
+            and not self.running_batch.reqs
+            and self.chunked_req is None
+        ),
     )
     monkeypatch.setattr(
         _Scheduler,
@@ -530,7 +540,11 @@ def test_sglang_multimodal_double_retraction_and_idle_pause(monkeypatch) -> None
     monkeypatch.setattr(
         _Scheduler,
         "release_memory_occupation",
-        lambda self, _r: None if self.is_fully_idle() else (_ for _ in ()).throw(AssertionError("not idle")),
+        lambda self, _r: (
+            None
+            if self.is_fully_idle()
+            else (_ for _ in ()).throw(AssertionError("not idle"))
+        ),
     )
     monkeypatch.setattr(_Scheduler, "resume_memory_occupation", lambda self, _r: None)
 
@@ -545,9 +559,7 @@ def test_sglang_multimodal_double_retraction_and_idle_pause(monkeypatch) -> None
 
     scheduler.resume_memory_occupation(SimpleNamespace(tags=["weights"]))
     assert scheduler.waiting_queue == []
-    scheduler.resume_memory_occupation(
-        SimpleNamespace(tags=["kv_cache", "cuda_graph"])
-    )
+    scheduler.resume_memory_occupation(SimpleNamespace(tags=["kv_cache", "cuda_graph"]))
     assert scheduler.waiting_queue == [req, late]
 
     # Cycle 2: engine is idle at pause time -> late request arriving while offloaded is still parked!
@@ -651,9 +663,15 @@ def test_rpent_sync_and_async_configs_resolve_and_validate(monkeypatch) -> None:
         sync_5env_cfg = compose(config_name="train_qwen3.5_4b_rpent_grpo_5env")
         sync_48gpu_cfg = compose(config_name="train_qwen3.5_4b_rpent_grpo_48gpu")
         async_48gpu_cfg = compose(config_name="train_qwen3.5_4b_rpent_grpo_48gpu_async")
-        stage1_cfg = compose(config_name="train_qwen3.8_27b_rpent_async_grpo_stage1_4env_88gpu")
-        stage2_cfg = compose(config_name="train_qwen3.8_27b_rpent_async_grpo_stage2_6env_88gpu")
-        stage3_cfg = compose(config_name="train_qwen3.8_27b_rpent_async_grpo_stage3_sim2real_88gpu")
+        stage1_cfg = compose(
+            config_name="train_qwen3.8_27b_rpent_async_grpo_stage1_4env_88gpu"
+        )
+        stage2_cfg = compose(
+            config_name="train_qwen3.8_27b_rpent_async_grpo_stage2_6env_88gpu"
+        )
+        stage3_cfg = compose(
+            config_name="train_qwen3.8_27b_rpent_async_grpo_stage3_sim2real_88gpu"
+        )
 
     expected_scales = ["group_level", "agent_level", "turn_level"]
     for cfg_obj in (
@@ -689,7 +707,10 @@ def test_rpent_sync_and_async_configs_resolve_and_validate(monkeypatch) -> None:
         assert acfg.runner.async_mode is True
         assert acfg.rollout.pause_mode == "retract"
         assert acfg.algorithm.down_sampling.do_down_sampling is True
-        assert acfg.algorithm.down_sampling.down_sampling_config.reject_equal_reward is True
+        assert (
+            acfg.algorithm.down_sampling.down_sampling_config.reject_equal_reward
+            is True
+        )
         assert acfg.rollout_buffer.max_buffered_groups == (
             acfg.rollout_buffer.max_inflight_groups + acfg.data.rollout_batch_size
         )
@@ -703,7 +724,8 @@ def test_rpent_sync_and_async_configs_resolve_and_validate(monkeypatch) -> None:
     assert (
         async_48gpu_cfg.env.rpent.libero.sampling_episodes
         + async_48gpu_cfg.env.rpent.robotwin.sampling_episodes
-        == async_48gpu_cfg.data.sampling_batch_size * async_48gpu_cfg.algorithm.group_size
+        == async_48gpu_cfg.data.sampling_batch_size
+        * async_48gpu_cfg.algorithm.group_size
     )
 
     assert stage2_cfg.rollout.tensor_parallel_size == 2
@@ -737,7 +759,9 @@ def test_rpent_sync_and_async_configs_resolve_and_validate(monkeypatch) -> None:
     assert "NCCL_IB_HCA" not in resolved_unset
     monkeypatch.setenv("NCCL_IB_HCA", "mlx5_0,mlx5_1")
     with initialize_config_dir(config_dir=str(cfg_dir), version_base="1.1"):
-        stage2_with_hca = compose(config_name="train_qwen3.8_27b_rpent_async_grpo_stage2_6env_88gpu")
+        stage2_with_hca = compose(
+            config_name="train_qwen3.8_27b_rpent_async_grpo_stage2_6env_88gpu"
+        )
     assert _env_vars(stage2_with_hca.rollout)["NCCL_IB_HCA"] == "mlx5_0,mlx5_1"
 
     monkeypatch.setattr(cfg_mod, "Cluster", lambda *a, **k: None)
@@ -1514,7 +1538,9 @@ def test_uneven_dp_pad_rows_balance_and_loss_normalization(monkeypatch) -> None:
         "multi_modal_inputs": [{"pixel_values": torch.zeros(1)}, None],
         "rewards": torch.tensor([1.0, 0.0]),
     }
-    padded = pad_actor_batch_rows(batch, divisor=2, dp_group=None, device="cpu", min_row_len=16)
+    padded = pad_actor_batch_rows(
+        batch, divisor=2, dp_group=None, device="cpu", min_row_len=16
+    )
     assert len(padded["input_ids"]) == 4
     assert len(padded["multi_modal_inputs"]) == 4
     assert padded["multi_modal_inputs"][2:] == [None, None]
@@ -1540,20 +1566,27 @@ def test_uneven_dp_pad_rows_balance_and_loss_normalization(monkeypatch) -> None:
     ]
     # Simulate all 6 ranks in-process with a shared in-memory all_to_all buffer
     rank_results = [
-        [SimpleNamespace(input_ids=[list(range(c))], tag=(r, i)) for i, c in enumerate(costs)]
+        [
+            SimpleNamespace(input_ids=[list(range(c))], tag=(r, i))
+            for i, c in enumerate(costs)
+        ]
         for r, costs in enumerate(per_rank_costs)
     ]
 
     def _run_balance_all_ranks():
         # Run a two-phase simulation: capture sends from all ranks, then deliver receives
-        monkeypatch.setattr(torch.distributed, "get_world_size", lambda g=None: world_size)
+        monkeypatch.setattr(
+            torch.distributed, "get_world_size", lambda g=None: world_size
+        )
         monkeypatch.setattr(torch.distributed, "get_backend", lambda g=None: "gloo")
 
         def _fake_all_gather_obj(out, obj, group=None):
             for idx, rank_costs in enumerate(per_rank_costs):
                 out[idx] = rank_costs
 
-        monkeypatch.setattr(torch.distributed, "all_gather_object", _fake_all_gather_obj)
+        monkeypatch.setattr(
+            torch.distributed, "all_gather_object", _fake_all_gather_obj
+        )
 
         # Phase A: capture outgoing sizes & byte payloads from each rank
         send_chunks: list[list[bytes]] = [[b""] * world_size for _ in range(world_size)]
@@ -1561,7 +1594,14 @@ def test_uneven_dp_pad_rows_balance_and_loss_normalization(monkeypatch) -> None:
             monkeypatch.setattr(torch.distributed, "get_rank", lambda g=None, _r=r: _r)
             sizes_seen: list[list[int]] = []
 
-            def _capture_a2a(output, input, output_split_sizes=None, input_split_sizes=None, group=None, _r=r):
+            def _capture_a2a(
+                output,
+                input,
+                output_split_sizes=None,
+                input_split_sizes=None,
+                group=None,
+                _r=r,
+            ):
                 if input_split_sizes is None:
                     sizes_seen.append(input.tolist())
                     output.zero_()
@@ -1583,17 +1623,28 @@ def test_uneven_dp_pad_rows_balance_and_loss_normalization(monkeypatch) -> None:
         for r in range(world_size):
             monkeypatch.setattr(torch.distributed, "get_rank", lambda g=None, _r=r: _r)
 
-            def _deliver_a2a(output, input, output_split_sizes=None, input_split_sizes=None, group=None, _r=r):
+            def _deliver_a2a(
+                output,
+                input,
+                output_split_sizes=None,
+                input_split_sizes=None,
+                group=None,
+                _r=r,
+            ):
                 if input_split_sizes is None:
                     for src in range(world_size):
                         output[src] = len(send_chunks[src][_r])
                 else:
                     joined = b"".join(send_chunks[src][_r] for src in range(world_size))
                     if joined:
-                        output.copy_(torch.frombuffer(bytearray(joined), dtype=torch.uint8))
+                        output.copy_(
+                            torch.frombuffer(bytearray(joined), dtype=torch.uint8)
+                        )
 
             monkeypatch.setattr(torch.distributed, "all_to_all_single", _deliver_a2a)
-            balanced_buckets.append(balance_rollout_groups(rank_results[r], dp_group=None))
+            balanced_buckets.append(
+                balance_rollout_groups(rank_results[r], dp_group=None)
+            )
         return balanced_buckets
 
     balanced = _run_balance_all_ranks()
@@ -1670,9 +1721,12 @@ def test_rpent_async_infra_failure_discards_group_instead_of_crashing() -> None:
         )
         warnings: list[str] = []
         worker.log_warning = warnings.append
+        worker.session_server_client = None
 
         async def _always_fail(_task):
-            raise RPentEpisodeError("HTTP 500 AttributeError: no bowl", kind="env_setup")
+            raise RPentEpisodeError(
+                "HTTP 500 AttributeError: no bowl", kind="env_setup"
+            )
 
         worker._run_episode = _always_fail
         return worker, warnings
@@ -1707,7 +1761,10 @@ def test_aligned_multimodal_history_expansion_merge_and_sanitization() -> None:
 
     # 1. Literal visual markers in user/tool messages are stripped; assistant text is preserved.
     sanitized_user = _normalize_message(
-        {"role": "user", "content": "hi <|vision_start|><|image_pad|><|video_pad|><|vision_end|> there"}
+        {
+            "role": "user",
+            "content": "hi <|vision_start|><|image_pad|><|video_pad|><|vision_end|> there",
+        }
     )
     assert sanitized_user["content"] == "hi  there"
     sanitized_tool = _normalize_message(
@@ -1715,7 +1772,10 @@ def test_aligned_multimodal_history_expansion_merge_and_sanitization() -> None:
             "role": "tool",
             "content": [
                 {"type": "text", "text": "obs <|image_pad|><|vision_start|>ok"},
-                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,AA=="},
+                },
             ],
         }
     )
@@ -1753,7 +1813,9 @@ def test_aligned_multimodal_history_expansion_merge_and_sanitization() -> None:
                 if isinstance(c, list):
                     for part in c:
                         if part.get("type") == "image_url":
-                            chunks.append("<|vision_start|> <|image_pad|> <|vision_end|>")
+                            chunks.append(
+                                "<|vision_start|> <|image_pad|> <|vision_end|>"
+                            )
                         else:
                             chunks.append(part.get("text", ""))
                 else:
@@ -1789,8 +1851,8 @@ def test_aligned_multimodal_history_expansion_merge_and_sanitization() -> None:
         Image.new("RGB", (w, h), color=color).save(buf, format="PNG")
         return buf.getvalue()
 
-    img0 = _png(56, 56, (10, 20, 30))   # 4*4 // 4 = 4 image tokens
-    img1 = _png(84, 56, (40, 50, 60))   # 4*6 // 4 = 6 image tokens
+    img0 = _png(56, 56, (10, 20, 30))  # 4*4 // 4 = 4 image tokens
+    img1 = _png(84, 56, (40, 50, 60))  # 4*6 // 4 = 6 image tokens
     fake_proc = _FakeImageProcessor()
     cache: dict = {}
 
@@ -1889,7 +1951,9 @@ def test_aligned_multimodal_history_expansion_merge_and_sanitization() -> None:
     assert merged[0].multi_modal_inputs["mm_token_type_ids"].shape == (
         len(merged[0].prompt_ids) + len(merged[0].response_ids),
     )
-    assert int((merged[0].multi_modal_inputs["mm_token_type_ids"] == 1).sum().item()) == 10
+    assert (
+        int((merged[0].multi_modal_inputs["mm_token_type_ids"] == 1).sum().item()) == 10
+    )
     assert merged[0].multi_modal_inputs["image_grid_thw"].shape == (2, 3)
 
 
@@ -1964,7 +2028,9 @@ def test_rpent_history_alignment_and_rollback() -> None:
     # find_safe_cutoff must not split between an assistant turn and its retry feedback.
     msgs = [
         LogicalMessage(kind="opening", wire=({"role": "user", "content": "start"},)),
-        LogicalMessage(kind="assistant", wire=({"role": "assistant", "content": "bad"},)),
+        LogicalMessage(
+            kind="assistant", wire=({"role": "assistant", "content": "bad"},)
+        ),
         LogicalMessage(kind="retry", wire=({"role": "user", "content": "fix"},)),
     ]
     assert find_safe_cutoff(msgs, keep_messages=1) == 1
@@ -2006,12 +2072,20 @@ def test_rpent_history_alignment_and_rollback() -> None:
         environment="libero",
     )
     err_kind, _, _, should_retry = conv2.validate_or_retry(
-        [{"id": "call_0_0", "name": "back_project", "arguments": {"z_range_cm": [float("nan"), 1.0]}}]
+        [
+            {
+                "id": "call_0_0",
+                "name": "back_project",
+                "arguments": {"z_range_cm": [float("nan"), 1.0]},
+            }
+        ]
     )
     assert err_kind == "tool_arguments" and should_retry is True
 
     # AppendOnlyHistory.request() rolls back on uncommitted continue/exit.
-    fake_tok = SimpleNamespace(tokenizer=SimpleNamespace(convert_tokens_to_ids=lambda _: 999))
+    fake_tok = SimpleNamespace(
+        tokenizer=SimpleNamespace(convert_tokens_to_ids=lambda _: 999)
+    )
     hist = AppendOnlyHistory(fake_tok)
     assert hist.chain_id == 0
     for _ in range(1):
@@ -2057,7 +2131,13 @@ def test_unpack_execute_response_strict_bounds() -> None:
     )
 
     meta = b'{"ok":true}'
-    valid = struct.pack("!I", len(meta)) + meta + struct.pack("!I", 1) + struct.pack("!I", 3) + b"abc"
+    valid = (
+        struct.pack("!I", len(meta))
+        + meta
+        + struct.pack("!I", 1)
+        + struct.pack("!I", 3)
+        + b"abc"
+    )
     parsed_meta, imgs = _unpack_execute_response(valid)
     assert parsed_meta == {"ok": True}
     assert imgs == [b"abc"]
@@ -2077,7 +2157,10 @@ def test_rpent_config_guards_and_runner_resume() -> None:
         {
             "runner": {"async_mode": False, "synchronous": True},
             "tools": {"rpent": {"max_episode_steps": 100}},
-            "algorithm": {"loss_scales": ["group_level", "agent_level", "turn_level"], "use_valid_token_scale": True},
+            "algorithm": {
+                "loss_scales": ["group_level", "agent_level", "turn_level"],
+                "use_valid_token_scale": True,
+            },
         }
     )
     with pytest.raises(ValueError, match="turn_level"):
@@ -2110,7 +2193,10 @@ def test_rpent_config_guards_and_runner_resume() -> None:
             "tools": {"rpent": {"max_episode_steps": 100}},
             "algorithm": {"loss_scales": [], "use_valid_token_scale": False},
             "agentloop": {"merge_prefix_turns": True},
-            "actor": {"training_backend": "megatron", "model": {"lm_head_chunk_size": 0}},
+            "actor": {
+                "training_backend": "megatron",
+                "model": {"lm_head_chunk_size": 0},
+            },
         }
     )
     with pytest.raises(ValueError, match="lm_head_chunk_size"):
@@ -2121,7 +2207,9 @@ def test_rpent_config_guards_and_runner_resume() -> None:
     called = []
     runner._load_buffer_checkpoint = lambda: called.append("buffer")
     runner.train_dataloader = SimpleNamespace(
-        load_state_dict=lambda _: (_ for _ in ()).throw(AssertionError("must not touch base train_dataloader"))
+        load_state_dict=lambda _: (_ for _ in ()).throw(
+            AssertionError("must not touch base train_dataloader")
+        )
     )
     runner._load_dataloader_checkpoint()
     assert called == ["buffer"]
@@ -2136,7 +2224,9 @@ def test_megatron_ensure_onloaded_respects_disaggregated_offload_flags() -> None
     mgr = MegatronModelManager.__new__(MegatronModelManager)
     mgr.is_weight_offloaded = False
     mgr.is_optimizer_offloaded = False
-    mgr._cfg = OmegaConf.create({"offload_weight": False, "offload_grad": False, "offload_optimizer": False})
+    mgr._cfg = OmegaConf.create(
+        {"offload_weight": False, "offload_grad": False, "offload_optimizer": False}
+    )
     calls: list[str] = []
     mgr.offload_model_weights_and_grad = lambda **kw: calls.append(f"wg:{kw}")
     mgr.offload_megatron_optimizer = lambda: calls.append("opt")
@@ -2146,13 +2236,17 @@ def test_megatron_ensure_onloaded_respects_disaggregated_offload_flags() -> None
     assert calls == []
 
     # Collocated mode still offloads as configured.
-    mgr._cfg = OmegaConf.create({"offload_weight": True, "offload_grad": True, "offload_optimizer": True})
+    mgr._cfg = OmegaConf.create(
+        {"offload_weight": True, "offload_grad": True, "offload_optimizer": True}
+    )
     with mgr.ensure_onloaded_and_then_offload():
         pass
     assert calls == ["wg:{'offload_grad': True, 'offload_weight': True}", "opt"]
 
 
-def test_trajectory_mean_loss_scales_invariant_to_compaction_and_dp_balance(monkeypatch) -> None:
+def test_trajectory_mean_loss_scales_invariant_to_compaction_and_dp_balance(
+    monkeypatch,
+) -> None:
     """Trajectory-Mean GRPO gives identical weight to short 1-chain and compacted 3-chain trajectories."""
     import torch
 
@@ -2203,12 +2297,16 @@ def test_trajectory_mean_loss_scales_invariant_to_compaction_and_dp_balance(monk
         row_losses.append((-(adv * ls)[m]).mean().item())
     traj0_total = row_losses[0]
     traj1_total = sum(row_losses[1:])
-    assert abs(traj0_total + traj1_total) < 1e-6, f"Imbalanced: {traj0_total} vs {traj1_total}"
+    assert abs(traj0_total + traj1_total) < 1e-6, (
+        f"Imbalanced: {traj0_total} vs {traj1_total}"
+    )
     assert abs(row_losses[2] / row_losses[1] - 3.0) < 1e-6
     assert abs(row_losses[3] / row_losses[1] - 2.0) < 1e-6
 
 
-def test_rpent_episode_error_backoff_retry_and_async_group_discarded(monkeypatch) -> None:
+def test_rpent_episode_error_backoff_retry_and_async_group_discarded(
+    monkeypatch,
+) -> None:
     """Layer 3: run_one_query retries with exponential backoff and discards group cleanly in async mode."""
     import asyncio
 
@@ -2306,20 +2404,22 @@ def test_all_rpent_configs_enable_cuda_graph_and_10k_episode_steps() -> None:
     from hydra import compose, initialize_config_dir
 
     cfg_dir = (
-        Path(__file__).resolve().parents[2]
-        / "examples"
-        / "agent"
-        / "rpent"
-        / "config"
+        Path(__file__).resolve().parents[2] / "examples" / "agent" / "rpent" / "config"
     )
     yaml_files = sorted(cfg_dir.glob("*.yaml"))
     assert len(yaml_files) >= 7
     with initialize_config_dir(version_base="1.1", config_dir=str(cfg_dir)):
         for path in yaml_files:
             cfg = compose(config_name=path.stem)
-            assert cfg.rollout.enforce_eager is False, f"{path.name}: enforce_eager must be False"
-            assert int(cfg.rollout.cuda_graph_max_bs) >= 4, f"{path.name}: cuda_graph_max_bs too small"
-            assert int(cfg.tools.rpent.max_episode_steps) == 10000, f"{path.name}: max_episode_steps != 10000"
+            assert cfg.rollout.enforce_eager is False, (
+                f"{path.name}: enforce_eager must be False"
+            )
+            assert int(cfg.rollout.cuda_graph_max_bs) >= 4, (
+                f"{path.name}: cuda_graph_max_bs too small"
+            )
+            assert int(cfg.tools.rpent.max_episode_steps) == 10000, (
+                f"{path.name}: max_episode_steps != 10000"
+            )
             assert int(cfg.algorithm.sampling_params.max_new_tokens) <= 12288, (
                 f"{path.name}: max_new_tokens exceeds 12K ({cfg.algorithm.sampling_params.max_new_tokens})"
             )
@@ -2336,14 +2436,12 @@ def test_async_mixed_simulators_allows_zero_floor_and_validates_88gpu_config() -
     from rlinf.workers.rollout_buffer.rollout_buffer_worker import RolloutBuffer
 
     cfg_dir = (
-        Path(__file__).resolve().parents[2]
-        / "examples"
-        / "agent"
-        / "rpent"
-        / "config"
+        Path(__file__).resolve().parents[2] / "examples" / "agent" / "rpent" / "config"
     )
     with initialize_config_dir(version_base="1.1", config_dir=str(cfg_dir)):
-        cfg = compose(config_name="train_qwen3.8_27b_rpent_async_grpo_stage1_4env_88gpu")
+        cfg = compose(
+            config_name="train_qwen3.8_27b_rpent_async_grpo_stage1_4env_88gpu"
+        )
 
     assert int(cfg.cluster.num_nodes) == 8
     assert int(cfg.data.rollout_batch_size) == 128
@@ -2352,7 +2450,11 @@ def test_async_mixed_simulators_allows_zero_floor_and_validates_88gpu_config() -
     assert cfg.algorithm.shuffle_rollout is True
     assert cfg.algorithm.recompute_logprobs is False
     assert cfg.algorithm.importance_sampling_fix is False
-    assert list(cfg.algorithm.loss_scales) == ["group_level", "agent_level", "turn_level"]
+    assert list(cfg.algorithm.loss_scales) == [
+        "group_level",
+        "agent_level",
+        "turn_level",
+    ]
     assert cfg.algorithm.use_valid_token_scale is False
     assert cfg.algorithm.down_sampling.do_down_sampling is True
     assert cfg.algorithm.down_sampling.down_sampling_config.reject_equal_reward is True
@@ -2437,3 +2539,636 @@ def test_async_mixed_simulators_allows_zero_floor_and_validates_88gpu_config() -
     assert admitted == {"robolab": 16, "maniskill": 15, "libero": 18, "metaworld": 18}
     next_task, block_reason = buf.select_next_task()
     assert next_task is None and block_reason == "inflight_limit"
+
+
+def test_rpent_session_server_metrics_and_yaml_validation(monkeypatch, tmp_path):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from hydra import compose, initialize_config_dir
+    from transformers import Qwen3_5Config
+
+    import rlinf.config as rlinf_cfg
+    from rlinf.agents.rpent.agent_loop import RPentAgentLoopWorker
+    from rlinf.agents.rpent.history import CompactionConfig
+    from rlinf.agents.rpent.simulators import mixed_simulators
+    from rlinf.utils.placement import PlacementMode
+    from rlinf.workers.agent.agent_loop import AgentLoopOutput, MultiAgentLoopOutput
+
+    worker = RPentAgentLoopWorker.__new__(RPentAgentLoopWorker)
+    worker.session_server_client = object()
+    t1 = AgentLoopOutput(
+        prompt_ids=[1, 2],
+        response_ids=[3, 4],
+        response_text="ok",
+        is_end=True,
+        extra_fields={"chain_id": 1, "turn_id": 0},
+    )
+    traj = MultiAgentLoopOutput(
+        single_turn_outputs=[t1],
+        extra_fields={
+            "success": True,
+            "environment": "libero",
+            "infra_retry_errors": [],
+            "turns": 1,
+            "chains": 1,
+            "elapsed_s": 5.0,
+            "generate_s": 2.0,
+            "sim_execute_s": 1.5,
+        },
+    )
+    turn, traj_f, group_f, train_f = worker.gen_extra_fields([traj], "{}")
+    assert turn is None and traj_f is None and group_f is None
+    assert train_f == {"idx_to_sub_traj": [0]}
+
+    metrics = worker.get_session_group_metrics([traj], "{}")
+    assert metrics["__mean__/rpent/success_rate"] == (1, 1)
+    assert metrics["__mean__/rpent/time/generate_s"] == (2.0, 1)
+    assert metrics["__mean__/rpent/time/sim_execute_s"] == (1.5, 1)
+
+    model_dir = tmp_path / "qwen3_5_model"
+    Qwen3_5Config(
+        architectures=["Qwen3_5ForConditionalGeneration"],
+        text_config={
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "vocab_size": 1024,
+        },
+    ).save_pretrained(model_dir)
+    monkeypatch.setenv("RPENT_MODEL_PATH", str(model_dir))
+    monkeypatch.setattr(rlinf_cfg, "Cluster", lambda *a, **kw: object())
+    cfg_dir = str(
+        (Path(__file__).resolve().parents[2] / "examples/agent/rpent/config").resolve()
+    )
+    for cfg_name, dp_size, instances in (
+        ("train_qwen3.5_4b_rpent_async_session_ningxia", 2, 2),
+        ("train_qwen3.8_27b_rpent_async_session_mtp_ningxia_8gpu", 2, 2),
+        ("train_qwen3.8_27b_rpent_async_stage1_session_mtp_88gpu", 8, 16),
+        ("train_qwen3.8_27b_rpent_async_stage2_session_mtp_88gpu", 8, 16),
+        ("train_qwen3.8_27b_rpent_async_stage3_session_mtp_88gpu", 8, 16),
+    ):
+        monkeypatch.setattr(
+            rlinf_cfg,
+            "ModelParallelComponentPlacement",
+            lambda cfg, cluster, _dp=dp_size, _inst=instances: SimpleNamespace(
+                is_collocated=True,
+                is_disaggregated=False,
+                placement_mode=PlacementMode.COLLOCATED,
+                has_dedicated_actor_inference=False,
+                actor_dp_size=_dp,
+                rollout_num_model_instances=_inst,
+                rollout_nnodes_per_model_instance=1,
+                get_hardware_ranks=lambda role: list(range(8)),
+            ),
+        )
+        with initialize_config_dir(config_dir=cfg_dir, version_base="1.1"):
+            cfg = compose(config_name=cfg_name)
+        validated = rlinf_cfg.validate_cfg(cfg)
+        assert validated.session_server.enable is True
+        assert validated.session_server.fold_continuous_turns is True
+        assert validated.agentloop.history_compaction.max_tokens is None
+        comp = CompactionConfig.from_cfg(
+            OmegaConf.to_container(validated.agentloop.history_compaction, resolve=True)
+        )
+        assert comp.token_trigger <= (
+            validated.runner.seq_length
+            - validated.algorithm.sampling_params.max_new_tokens
+        )
+        sims = mixed_simulators(validated)
+        assert sims, f"Expected non-empty simulators for {cfg_name}"
+
+
+def test_rpent_run_one_query_rolls_back_session_turns_on_retry():
+    """Episode infra retry on SessionServer must abandon prior partial turns first."""
+    import asyncio
+
+    from rlinf.agents.rpent.agent_loop import RPentAgentLoopWorker, RPentEpisodeError
+    from rlinf.workers.agent.agent_loop import AgentLoopOutput, MultiAgentLoopOutput
+
+    worker = RPentAgentLoopWorker.__new__(RPentAgentLoopWorker)
+    worker.cfg = OmegaConf.create(
+        {"agentloop": {"max_infra_retries": 1, "infra_retry_backoff_s": 0.0}}
+    )
+    events: list[str] = []
+
+    async def _roll_back():
+        events.append("abandon")
+
+    attempts = {"n": 0}
+
+    async def _fake_episode(_task):
+        attempts["n"] += 1
+        events.append(f"attempt_{attempts['n']}")
+        if attempts["n"] == 1:
+            raise RPentEpisodeError("sim crashed on turn 2", kind="tool_transport")
+        return MultiAgentLoopOutput(
+            single_turn_outputs=[
+                AgentLoopOutput(prompt_ids=[1], response_ids=[2], reward_score=1.0)
+            ]
+        )
+
+    worker.log_warning = lambda *_a, **_kw: None
+    worker.roll_back_session_turns = _roll_back
+    worker._run_episode = _fake_episode
+
+    res = asyncio.run(worker.run_one_query([1], ['{"environment": "libero"}']))
+    assert events == ["attempt_1", "abandon", "attempt_2"]
+    assert res.extra_fields["infra_retries"] == 1
+
+
+def test_qwen35_agentic_tokenizer_clears_thinking_on_user_turn():
+    """Qwen35AgenticTokenizer must probe thinking clearing without corrupting _ANCHOR_TURNS."""
+    from rlinf.agents.tokenization.agentic_tokenizer import Qwen35AgenticTokenizer
+
+    class _FakeQwen35Tokenizer:
+        unk_token_id = 0
+        eos_token_id = 1
+
+        def apply_chat_template(
+            self,
+            messages,
+            tokenize=False,
+            add_generation_prompt=False,
+            **kwargs,
+        ):
+            del tokenize, kwargs
+            # Qwen3.5 strips earlier assistant reasoning once a later user turn appears.
+            last_user = max(
+                (i for i, m in enumerate(messages) if m["role"] == "user"),
+                default=-1,
+            )
+            parts = []
+            for idx, msg in enumerate(messages):
+                role = msg["role"]
+                content = msg["content"]
+                reasoning = msg.get("reasoning_content", "")
+                if role == "assistant" and idx > last_user:
+                    parts.append(
+                        f"<|im_start|>assistant\n<think>\n{reasoning}\n</think>\n\n{content}<|im_end|>\n"
+                    )
+                else:
+                    parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+            if add_generation_prompt:
+                parts.append("<|im_start|>assistant\n")
+            return "".join(parts)
+
+        def __call__(self, text, add_special_tokens=False):
+            del add_special_tokens
+            return {"input_ids": [ord(c) for c in text]}
+
+        def convert_tokens_to_ids(self, token):
+            return {"<think>": 151667, "</think>": 151668}.get(token)
+
+    tok = Qwen35AgenticTokenizer(_FakeQwen35Tokenizer())
+    assert tok.clears_thinking_on_user_turn is True
+    assert tok.clears_thinking_for([{"role": "user", "content": "obs"}]) is True
+    inc = tok.render_incremental_text([{"role": "user", "content": "obs"}])
+    assert inc == "<|im_start|>user\nobs<|im_end|>\n<|im_start|>assistant\n"
+    assert isinstance(
+        tok.render_incremental([{"role": "user", "content": "obs"}]), list
+    )
+
+    # Non-user rewrite that corrupts the anchor must still fail loudly.
+    tok._end_of_turn = "<|missing_eot|>"
+    with pytest.raises(ValueError, match="rewrote the anchor"):
+        tok.render_incremental_text([{"role": "tool", "content": "ok"}])
+
+
+def test_rpent_async_session_server_env_optional_on_struct_cfg():
+    """Accessing optional session_server on a struct-locked config must not crash."""
+    import importlib.util
+
+    train_path = Path(__file__).resolve().parents[2] / "examples/agent/rpent/train.py"
+    spec = importlib.util.spec_from_file_location("rpent_train_mod", train_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    cfg = OmegaConf.create(
+        {
+            "runner": {"async_mode": True},
+            "agentloop": {"env_vars": {"FOO": "1"}},
+        }
+    )
+    OmegaConf.set_struct(cfg, True)
+    assert mod._env_vars(cfg.get("session_server", None)) is None
+    assert mod._env_vars(OmegaConf.create({"env_vars": {"A": 1}})) == {"A": "1"}
+
+
+@pytest.mark.parametrize(
+    ("config_name", "session_enabled"),
+    [
+        ("train_qwen3.5_4b_rpent_grpo_40gpu_libero_async", False),
+        ("train_qwen3.5_4b_rpent_grpo_40gpu_libero_async_session", True),
+    ],
+)
+def test_40gpu_4b_libero_async_configs_validate_cleanly(
+    monkeypatch, tmp_path, config_name: str, session_enabled: bool
+):
+    """40-GPU 4B LIBERO baseline and SessionServer configs must validate cleanly."""
+    from hydra import compose, initialize_config_dir
+    from transformers import Qwen3_5Config
+
+    import rlinf.config as rlinf_cfg
+    from rlinf.agents.rpent.simulators import mixed_simulators
+    from rlinf.config import (
+        _validate_lm_head_chunk_size,
+        validate_multimodal_learner_cfg,
+        validate_rpent_async_cfg,
+        validate_session_server_cfg,
+    )
+    from rlinf.utils.placement import PlacementMode
+    from rlinf.workers.rollout.sglang_server_args import (
+        build_server_args,
+        validate_sglang_config,
+    )
+
+    model_dir = tmp_path / "qwen3_5_model"
+    Qwen3_5Config(
+        architectures=["Qwen3_5ForConditionalGeneration"],
+        text_config={
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "vocab_size": 1024,
+        },
+    ).save_pretrained(model_dir)
+    monkeypatch.setenv("RPENT_MODEL_PATH", str(model_dir))
+    monkeypatch.setattr(rlinf_cfg, "Cluster", lambda *a, **kw: object())
+    monkeypatch.setattr(
+        rlinf_cfg,
+        "ModelParallelComponentPlacement",
+        lambda cfg, cluster: SimpleNamespace(
+            is_collocated=True,
+            is_disaggregated=False,
+            placement_mode=PlacementMode.COLLOCATED,
+            has_dedicated_actor_inference=False,
+            actor_dp_size=20,
+            rollout_num_model_instances=40,
+            rollout_nnodes_per_model_instance=1,
+            get_hardware_ranks=lambda role: list(range(40)),
+        ),
+    )
+
+    cfg_dir = str(Path(__file__).resolve().parents[2] / "examples/agent/rpent/config")
+    with initialize_config_dir(config_dir=cfg_dir, version_base="1.1"):
+        cfg = compose(config_name=config_name)
+
+    sims = mixed_simulators(cfg)
+    assert list(sims.keys()) == ["libero"]
+    assert int(cfg.tools.rpent.image_size) == 1024
+    assert int(cfg.data.rollout_batch_size) == 40
+    assert int(cfg.data.sampling_batch_size) == 60
+    assert int(cfg.rollout_buffer.max_inflight_groups) == 60
+    assert int(cfg.rollout_buffer.max_buffered_groups) == 100
+    assert int(cfg.actor.model.lm_head_chunk_size) == 256
+    assert cfg.actor.model.load_mtp is False
+    assert "SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE" not in (
+        cfg.rollout.get("env_vars") or {}
+    )
+    assert "store_images_on_disk" not in cfg.tools.rpent
+    for dead_actor_key in (
+        "response_only_logits",
+        "multimodal",
+        "expect_multi_modal_inputs",
+        "trim_right_padding",
+    ):
+        assert dead_actor_key not in cfg.actor
+
+    validated = rlinf_cfg.validate_cfg(cfg)
+    validate_rpent_async_cfg(validated)
+    _validate_lm_head_chunk_size(validated)
+    validate_multimodal_learner_cfg(validated)
+    if session_enabled:
+        assert validated.session_server.enable is True
+        assert validated.session_server.fold_continuous_turns is True
+        assert validated.rollout.router.type == "sglang"
+        assert validated.rollout.router.policy == "cache_aware"
+        validate_session_server_cfg(validated)
+    else:
+        assert validated.get("session_server", None) is None
+
+    validate_sglang_config(
+        validated.rollout.sglang, session_server_enabled=session_enabled
+    )
+    server_args = build_server_args(
+        base_args={"enable_memory_saver": not validated.rollout.enforce_eager},
+        cuda_graph_max_bs=int(validated.rollout.cuda_graph_max_bs),
+        version_dependent_defaults={},
+        sglang_cfg=validated.rollout.sglang,
+        valid_fields=set(),
+        sync_mtp=False,
+        is_rl_weight_sync=True,
+    )
+    assert server_args["enable_memory_saver"] is True
+    assert server_args["enable_weights_cpu_backup"] is True
+    assert server_args["mamba_full_memory_ratio"] == 0.2
+
+
+def test_legacy_rpent_grpo_clean_fallback_compatibility(monkeypatch):
+    """Verify RLinf RPent wrappers work when only legacy RPent modules exist."""
+    import importlib
+    import struct
+    import sys
+    import types
+
+    import httpx
+
+    import rlinf.agents.rpent.agent_loop as al_mod
+    import rlinf.agents.rpent.history as hist_mod
+
+    conv_mod = types.ModuleType("robots.rl.conversation")
+    conv_mod.DEFAULT_IMAGE_TOKENS = 1
+    conv_mod.IMAGE_PLACEHOLDER_PREFIX = "rpent://image/"
+    conv_mod.MERGE_SIZE = 2
+    conv_mod.PATCH_SIZE = 16
+    conv_mod.TOOL_RESPONSE_CLOSE = "</tool_response>"
+    conv_mod.TOOL_RESPONSE_OPEN = "<tool_response>"
+
+    @dataclass(frozen=True)
+    class _FakeLogicalMessage:
+        kind: str
+        wire: tuple[dict[str, Any], ...]
+        tool_call_ids: tuple[str, ...] = ()
+        images: tuple[bytes, ...] = ()
+        image_tokens: int = 0
+
+    @dataclass(frozen=True)
+    class _FakeCompactionConfig:
+        max_messages: int | None = 80
+        keep_messages: int = 10
+        context_window: int | None = 262144
+        max_fraction: float | None = 0.7
+        max_tokens: int | None = None
+        preserve_first_user_message: bool = True
+
+        @classmethod
+        def from_dict(cls, data):
+            if data is None:
+                return None
+            return cls(
+                max_messages=data.get("max_messages", 80),
+                keep_messages=int(data.get("keep_messages", 10)),
+                context_window=data.get("context_window", 262144),
+                max_fraction=data.get("max_fraction", 0.7),
+                max_tokens=data.get("max_tokens"),
+                preserve_first_user_message=bool(
+                    data.get("preserve_first_user_message", True)
+                ),
+            )
+
+    @dataclass
+    class _FakeEpisodeConversation:
+        system_prompt: str
+        user_message: str
+        initial_observation_text: str
+        tools: list[dict[str, Any]]
+        environment: str
+        compaction: _FakeCompactionConfig | None = None
+        max_output_retries: int = 1
+        messages: list[_FakeLogicalMessage] = field(default_factory=list)
+        output_retries: int = 0
+
+        def __post_init__(self):
+            self._openai_wire_cache = {}
+            if not self.messages:
+                self.messages = [
+                    _FakeLogicalMessage(
+                        kind="opening",
+                        wire=(
+                            {"role": "system", "content": self.system_prompt},
+                            {"role": "user", "content": self.user_message},
+                        ),
+                    )
+                ]
+
+        def maybe_compact(self, *, current_tokens=None, count_text=None):
+            del current_tokens, count_text
+            return False
+
+    conv_mod.LogicalMessage = _FakeLogicalMessage
+    conv_mod.CompactionConfig = _FakeCompactionConfig
+    conv_mod.EpisodeConversation = _FakeEpisodeConversation
+    conv_mod.find_safe_cutoff = lambda msgs, keep: max(0, len(msgs) - keep)
+    conv_mod.count_image_tokens = lambda _b: 1
+    conv_mod.estimate_logical_tokens = lambda msgs, tools=None, count_text=None: (
+        len(msgs) * 10
+    )
+
+    units_mod = types.ModuleType("robots.rl.units")
+    units_mod.argument_hint = lambda name, env: f"{env}:{name}"
+
+    robots_pkg = types.ModuleType("robots")
+    rl_pkg = types.ModuleType("robots.rl")
+
+    # Temporarily force ModuleNotFoundError for robots.rl.protocol.*
+    for key in list(sys.modules):
+        if key == "robots.rl.protocol" or key.startswith("robots.rl.protocol."):
+            monkeypatch.setitem(sys.modules, key, None)
+    monkeypatch.setitem(sys.modules, "robots", robots_pkg)
+    monkeypatch.setitem(sys.modules, "robots.rl", rl_pkg)
+    monkeypatch.setitem(sys.modules, "robots.rl.conversation", conv_mod)
+    monkeypatch.setitem(sys.modules, "robots.rl.units", units_mod)
+
+    try:
+        reloaded_hist = importlib.reload(hist_mod)
+        reloaded_al = importlib.reload(al_mod)
+
+        cfg = reloaded_hist.CompactionConfig.from_cfg(
+            {"keep_messages": 1, "max_fraction": 0.25, "receipts": False}
+        )
+        assert cfg is not None and cfg.keep_messages == 1
+
+        conv = reloaded_hist.EpisodeConversation(
+            system_prompt="sys",
+            user_message="usr",
+            initial_observation_text="{}",
+            tools=[],
+            environment="libero",
+            compaction=cfg,
+            initial_images=(),
+            initial_image_cameras=(),
+            record_history=False,
+        )
+        assert conv.estimate_tokens() == 10
+        conv.messages.extend(
+            [
+                _FakeLogicalMessage(kind="assistant", wire=({"role": "assistant"},)),
+                _FakeLogicalMessage(kind="tool", wire=({"role": "tool"},)),
+            ]
+        )
+        assert conv.maybe_compact(force=True) is True
+        assert [m.kind for m in conv.messages] == ["opening", "tool"]
+        assert reloaded_hist._smart_resize_dimensions(1024, 1024) == (1024, 1024)
+
+        seen_payloads = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            seen_payloads.append((request.url.path, body))
+            if request.url.path.endswith("/sessions/open"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "session_id": "s1",
+                        "done": False,
+                        "success": False,
+                        "truncated": False,
+                    },
+                )
+            if request.url.path.endswith("/execute"):
+                meta = json.dumps(
+                    {"text": "ok", "done": False, "success": False, "truncated": False}
+                ).encode("utf-8")
+                png = b"fake-png"
+                packed = (
+                    struct.pack("!I", len(meta))
+                    + meta
+                    + struct.pack("!I", 1)
+                    + struct.pack("!I", len(png))
+                    + png
+                )
+                return httpx.Response(
+                    200,
+                    content=packed,
+                    headers={
+                        "content-type": "application/vnd.rpent.execute+octet-stream"
+                    },
+                )
+            return httpx.Response(200, json={"closed": True})
+
+        async def _exercise():
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)
+            ) as client:
+                sc = reloaded_al.SimPoolClient(client)
+                opened, init_imgs = await sc.open_session(
+                    "http://sim:28561",
+                    {"environment": "libero", "seed": 0},
+                    image_size=1024,
+                    include_jaw_mm=False,
+                )
+                assert opened["session_id"] == "s1" and init_imgs == []
+                res, imgs = await sc.execute("http://sim:28561", "s1", "view_env", {})
+                assert res["text"] == "ok" and imgs == [b"fake-png"]
+                await sc.close_session("http://sim:28561", "s1")
+
+        import asyncio
+
+        asyncio.run(_exercise())
+        assert seen_payloads[0][1]["image_size"] == 1024
+        assert "include_jaw_mm" not in seen_payloads[0][1]
+    finally:
+        monkeypatch.undo()
+        importlib.reload(hist_mod)
+        importlib.reload(al_mod)
+
+
+def test_rpent_sample_turn_overflow_compaction_matches_conversation_signature():
+    """Verify overflow compaction calls maybe_compact with (current_tokens, force) only."""
+    import asyncio
+    from contextlib import nullcontext
+
+    from omegaconf import OmegaConf
+
+    from rlinf.agents.rpent.agent_loop import RPentAgentLoopWorker
+    from rlinf.agents.rpent.history import RenderedTurn
+
+    compact_calls: list[tuple[int | None, bool]] = []
+
+    class _StrictConversation:
+        tools = []
+
+        def __init__(self) -> None:
+            self.compacted = False
+
+        def wire_messages(self):
+            return [{"role": "user", "content": "hi"}]
+
+        def images(self):
+            return []
+
+        def maybe_compact(
+            self,
+            current_tokens: int | None = None,
+            *,
+            count_text=None,
+            force: bool = False,
+        ) -> bool:
+            del count_text
+            compact_calls.append((current_tokens, force))
+            if self.compacted:
+                return False
+            self.compacted = True
+            return True
+
+    class _FakeHistory:
+        chain_id = 1
+
+        def __init__(self, conv: _StrictConversation) -> None:
+            self._conv = conv
+
+        def request(self):
+            return nullcontext(lambda: None)
+
+        def render_turn(self, *_a, **_kw):
+            length = 4 if self._conv.compacted else 95
+            return RenderedTurn(input_ids=[1] * length)
+
+        def record(self, *_a, **_kw):
+            pass
+
+    worker = RPentAgentLoopWorker.__new__(RPentAgentLoopWorker)
+    worker.cfg = OmegaConf.create(
+        {
+            "runner": {"seq_length": 100, "synchronous": False},
+            "algorithm": {"sampling_params": {"max_new_tokens": 20}},
+            "rollout": {"rollout_backend": "sglang", "sglang": {}},
+        }
+    )
+    worker.tokenizer = SimpleNamespace(
+        eos_token_id=2,
+        eos_token="<|endoftext|>",
+        decode=lambda ids, skip_special_tokens=False: "done",
+    )
+    worker._pixel_dtype = None
+    worker._multimodal_image_cache = {}
+    worker._visual_special_token_ids = frozenset()
+    worker._thinking_enabled = False
+    worker.session_server_client = None
+
+    async def _fake_generate(prompt_ids, **_kw):
+        assert len(prompt_ids) == 4
+        return {
+            "output_ids": [10, 2],
+            "finish_reason": {"type": "stop"},
+            "version_start": 1,
+            "version_end": 1,
+        }
+
+    async def _fake_parse(_response_ids, _tools, _turn_idx):
+        return "done", [], {"role": "assistant", "content": "done"}
+
+    worker.generate = _fake_generate
+    worker._parse_response = _fake_parse
+
+    conv = _StrictConversation()
+    history = _FakeHistory(conv)
+    turn_output, _calls, _msg, finish, _ver = asyncio.run(
+        worker._sample_turn(
+            episode_id="ep1",
+            turn_idx=0,
+            conv=conv,
+            history=history,
+            weight_version=None,
+        )
+    )
+    assert turn_output is not None and finish == "stop"
+    assert compact_calls == [(100, True)]

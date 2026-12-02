@@ -53,6 +53,7 @@ from typing import Optional
 
 import aiohttp  # noqa: E402
 import pytest
+import torch
 
 # The session server's HTTP layer, its mock engine, and the SGLang module its
 # worker imports (for the default sampling params) need these packages. The
@@ -618,6 +619,32 @@ class TestSessionServerConfig:
         with pytest.raises(ValueError, match="is not supported for runner.task_type"):
             validate_reasoning_eval_cfg(cfg)
 
+    def test_session_server_rejects_sglang_keep_alive_env_override(self):
+        """SGLANG_TIMEOUT_KEEP_ALIVE is owned by session_server.engine_keep_alive_s."""
+        cfg = OmegaConf.create(
+            {
+                "cluster": {"auto_scheduler": False},
+                "runner": {"async_mode": True},
+                "reward": {"reward_type": "searchr1"},
+                "actor": {"training_backend": "megatron"},
+                "rollout": {
+                    "sglang": {
+                        "backend_type": "server",
+                        "env": {"SGLANG_TIMEOUT_KEEP_ALIVE": "90"},
+                    },
+                },
+                "session_server": {
+                    "enable": True,
+                    "keep_alive_s": 60,
+                    "engine_keep_alive_s": 120,
+                    "generate_timeout_s": 600,
+                    "per_task": {},
+                },
+            }
+        )
+        with pytest.raises(ValueError, match="SGLANG_TIMEOUT_KEEP_ALIVE"):
+            validate_session_server_cfg(cfg)
+
 
 class TestAssembly:
     def test_assembled_result_matches_get_rollout_result(self):
@@ -1128,6 +1155,15 @@ class TestTurnClassification:
         """
         turns = self._turns(list(range(300, 305)) + list(range(400, 403)))
         continues, counts = classify_turns(turns, [5, 10, 2], set(), "chat", 0, 0)
+        assert continues == [False, True, False]
+        assert counts.rewritten == 1
+
+    def test_third_turn_declared_rewritten_allows_generate_compaction(self):
+        """Generate callers declaring rewritten_turns survive reasoning stripping."""
+        turns = self._turns(list(range(300, 305)) + list(range(400, 403)))
+        continues, counts = classify_turns(
+            turns, [5, 10, 2], set(), None, 0, 0, rewritten_turns={2}
+        )
         assert continues == [False, True, False]
         assert counts.rewritten == 1
 
@@ -2344,6 +2380,9 @@ class TestStartupFailure:
         server._host = "127.0.0.1"
         server._port = find_available_port()
         server._chat_template_kwargs = {}
+        server._minimum_output_tokens = 0
+        server._multimodal_ctx = None
+        server._max_seq_length = 0
         server._http_server = SimpleNamespace(started=False)
         server._http_server_task = None
         server._serve_error = None
@@ -2846,3 +2885,1048 @@ class TestPayloadWriterFailures:
 async def _append_async(target, value):
     """Record a group id the way the writer's callback does."""
     target.append(value)
+
+
+def test_session_server_aligned_multimodal_chat_and_generate(monkeypatch):
+    import base64
+    import io
+    from unittest.mock import AsyncMock
+
+    from PIL import Image
+
+    from rlinf.agents.tokenization.agentic_tokenizer import get_agentic_tokenizer
+    from rlinf.hybrid_engines.sglang.multimodal import IMAGE_SPANS_PARAM
+    from rlinf.workers.rollout.session_server.chat_completions import (
+        ChatCheckpoint,
+        ChatCompletions,
+    )
+    from rlinf.workers.rollout.session_server.multimodal import (
+        MultimodalSessionContext,
+    )
+
+    class _FakeImageProc:
+        patch_size = 14
+        merge_size = 2
+        size = {"shortest_edge": 56 * 56, "longest_edge": 28 * 28 * 1280}
+
+        def __call__(self, images, return_tensors="pt", size=None):
+            width = images[0].width
+            grid = torch.tensor([[1, 2, 4]] if width <= 20 else [[1, 4, 4]])
+            return {
+                "pixel_values": torch.full((int(grid.prod().item()), 3), float(width)),
+                "image_grid_thw": grid,
+            }
+
+    vocab = {
+        "<|vision_start|>": 101,
+        "<|image_pad|>": 102,
+        "<|vision_end|>": 103,
+        "<|im_end|>": 104,
+        "<think>": 105,
+        "</think>": 106,
+        "\n": 107,
+    }
+
+    class _FakeTokenizer:
+        unk_token_id = 0
+
+        def convert_tokens_to_ids(self, tokens):
+            if isinstance(tokens, str):
+                return vocab.get(tokens, 0)
+            return [vocab.get(tok, 0) for tok in tokens]
+
+        def encode(self, text, add_special_tokens=False):
+            out, i = [], 0
+            while i < len(text):
+                matched = next((tok for tok in vocab if text.startswith(tok, i)), None)
+                if matched:
+                    out.append(vocab[matched])
+                    i += len(matched)
+                else:
+                    out.append(ord(text[i]) + 1000)
+                    i += 1
+            return out
+
+        def __call__(self, text, add_special_tokens=False):
+            return {"input_ids": self.encode(text, add_special_tokens=False)}
+
+        def apply_chat_template(
+            self,
+            messages,
+            tools=None,
+            add_generation_prompt=True,
+            tokenize=False,
+            return_dict=False,
+            **kwargs,
+        ):
+            last_user = max(
+                (i for i, m in enumerate(messages) if m.get("role") == "user"),
+                default=-1,
+            )
+            parts = []
+            if tools is not None:
+                parts.append("tools:" + json.dumps(tools, ensure_ascii=False))
+            for idx, m in enumerate(messages):
+                content = m.get("content", "")
+                if isinstance(content, list):
+                    rendered = "".join(
+                        "<|vision_start|><|image_pad|><|vision_end|>"
+                        if p.get("type") == "image_url"
+                        else p.get("text", "")
+                        for p in content
+                    )
+                else:
+                    rendered = str(content)
+                reasoning = ""
+                if (
+                    m.get("role") == "assistant"
+                    and m.get("reasoning_content")
+                    and idx > last_user
+                ):
+                    reasoning = f"<think>{m['reasoning_content']}</think>"
+                calls = ""
+                if m.get("tool_calls"):
+                    calls = json.dumps(m["tool_calls"], ensure_ascii=False)
+                parts.append(f"{m['role']}:{reasoning}{rendered}{calls}<|im_end|>\n")
+            if add_generation_prompt:
+                parts.append("assistant:<think>")
+            rendered_text = "|".join(parts)
+            return (
+                self.encode(rendered_text, add_special_tokens=False)
+                if tokenize
+                else rendered_text
+            )
+
+    def _make_png_bytes(width: int) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (width, 16), "red").save(buf, format="PNG")
+        return buf.getvalue()
+
+    def _b64_url(raw: bytes) -> str:
+        return "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+
+    tok = _FakeTokenizer()
+    proc = SimpleNamespace(tokenizer=tok, image_processor=_FakeImageProc())
+    monkeypatch.setattr(
+        "transformers.AutoProcessor.from_pretrained", lambda *a, **kw: proc
+    )
+    ctx = MultimodalSessionContext(model_path="dummy", precision="bf16")
+    chat_entry = ChatCompletions(get_agentic_tokenizer(tok, "qwen3_5"), "dummy")
+
+    img1 = _make_png_bytes(16)
+    img2 = _make_png_bytes(32)
+    tools_with_literal = [
+        {
+            "type": "function",
+            "function": {
+                "name": "look",
+                "description": "Note <|vision_start|><|image_pad|><|vision_end|>",
+            },
+        }
+    ]
+    msgs1 = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": _b64_url(img1)}},
+                {
+                    "type": "text",
+                    "text": "Literal <|vision_start|><|image_pad|><|vision_end|> __rlinf_lit_imgpad_0__!",
+                },
+            ],
+        }
+    ]
+    rendered1, info1 = ctx.render_chat(
+        chat_entry, None, [], msgs1, tools_with_literal, None
+    )
+    assert len(info1["spans"]) == 1
+    s1, e1 = info1["spans"][0]
+    assert e1 - s1 == 2
+    assert rendered1.input_ids[s1 - 1 : e1 + 1] == [101, 102, 102, 103]
+    assert sum(1 for tid in rendered1.input_ids if tid == 102) == 4
+    needle = tok.encode("__rlinf_lit_imgpad_0__")
+    assert any(
+        rendered1.input_ids[k : k + len(needle)] == needle
+        for k in range(len(rendered1.input_ids) - len(needle) + 1)
+    )
+
+    with pytest.raises(ValueError, match="embedded image data URLs"):
+        ctx.render_chat(
+            chat_entry,
+            None,
+            [],
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": "http://x/a.png"}}
+                    ],
+                }
+            ],
+            None,
+            None,
+        )
+    with pytest.raises(ValueError, match="System messages"):
+        ctx.render_chat(
+            chat_entry,
+            None,
+            [],
+            [
+                {
+                    "role": "system",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": _b64_url(img1)}}
+                    ],
+                }
+            ],
+            None,
+            None,
+        )
+    with pytest.raises(ValueError, match="Invalid image payload"):
+        ctx.render_chat(
+            chat_entry,
+            None,
+            [],
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": _b64_url(b"badpng")}}
+                    ],
+                }
+            ],
+            None,
+            None,
+        )
+
+    worker = SessionServerWorker.__new__(SessionServerWorker)
+    worker._cfg = OmegaConf.create(
+        {
+            "rollout": {
+                "record_token_weight_versions": True,
+                "sglang": {"align_multimodal_inputs": True},
+            },
+            "runner": {"seq_length": 4096},
+            "session_server": {"minimum_output_tokens": 16},
+            "algorithm": {"loss_scales": ["agent_level"]},
+        }
+    )
+    worker._max_seq_length = 4096
+    worker._minimum_output_tokens = 16
+    worker._multimodal_ctx = ctx
+    worker._return_logprob = True
+    worker._verify_assembly = False
+    worker._routing_granularity = "group"
+    worker._loaded_versions = [1]
+    worker._metrics = {
+        "session_server/prefix_rewritten": 0,
+        "session_server/prefix_continuous": 0,
+    }
+    worker._sampling_params = {"max_new_tokens": 64}
+    worker._groups = {1: _GroupState(group_id=1, task_name="rpent", group_size=1)}
+    worker._reported_sessions = {}
+    forwarded_bodies = []
+
+    async def fake_forward(body, routing_key, task_name):
+        forwarded_bodies.append(body)
+        return {
+            "output_ids": [10, 11, 104],
+            "meta_info": {
+                "finish_reason": {"type": "stop"},
+                "rollout_weight_versions": [1, 1, 1],
+                "output_token_logprobs": [[-0.1, 10], [-0.2, 11], [-0.3, 104]],
+                "weight_version": 1,
+            },
+        }
+
+    worker._forward_generate = fake_forward
+    emitted_parts = []
+    worker._emit_part = AsyncMock(
+        side_effect=lambda sess, part: emitted_parts.append(part)
+    )
+    worker._maybe_finalize = AsyncMock(return_value=False)
+
+    session = _SessionState(session_id="s1", group_id=1, traj_index=0, entry="chat")
+    worker._sessions = {"s1": session}
+
+    ok_res, err = asyncio.run(
+        worker._generate_core(
+            session, rendered1.input_ids, None, None, image_info=info1
+        )
+    )
+    assert err is None
+    assert forwarded_bodies[-1]["sampling_params"]["custom_params"] == {
+        IMAGE_SPANS_PARAM: info1["spans"]
+    }
+    assert len(forwarded_bodies[-1]["image_data"]) == 1
+    assert len(emitted_parts[-1].image_input["new_images"]) == 1
+
+    assistant_call = {
+        "role": "assistant",
+        "reasoning_content": "think",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "look",
+                    "arguments": json.dumps(
+                        {"note": "<|vision_start|><|image_pad|><|vision_end|>"}
+                    ),
+                },
+            }
+        ],
+    }
+    tool_msg = {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": [{"type": "image_url", "image_url": {"url": _b64_url(img2)}}],
+    }
+    msgs2 = [*msgs1, assistant_call, tool_msg]
+    conv1 = ChatConversation(
+        messages=[*msgs1, assistant_call],
+        tools=tools_with_literal,
+        checkpoint=ChatCheckpoint(
+            messages=msgs1,
+            last_input=None,
+            last_output=None,
+            tools=tools_with_literal,
+            image_history=info1,
+        ),
+    )
+    rendered2, info2 = ctx.render_chat(
+        chat_entry,
+        conv1,
+        rendered1.input_ids + [10, 11, 104],
+        msgs2,
+        tools_with_literal,
+        session.image_history,
+    )
+    assert rendered2.input_ids[: len(rendered1.input_ids) + 3] == [
+        *rendered1.input_ids,
+        10,
+        11,
+        104,
+    ]
+    assert len(info2["spans"]) == 2
+    assert info2["spans"][1][1] - info2["spans"][1][0] == 4
+    ok_res2, err2 = asyncio.run(
+        worker._generate_core(
+            session, rendered2.input_ids, None, None, image_info=info2
+        )
+    )
+    assert err2 is None
+    assert session.turns[1].lcp == len(rendered1.input_ids) + 3
+    assert list(emitted_parts[-1].image_input["new_images"].keys()) == [
+        info2["digests"][1]
+    ]
+
+    rendered_rb, info_rb = ctx.render_chat(
+        chat_entry,
+        conv1,
+        rendered1.input_ids + [10, 11, 104],
+        msgs1,
+        tools_with_literal,
+        info2,
+    )
+    assert rendered_rb.rollback is True
+    assert info_rb["spans"] == info1["spans"]
+
+    gen_calls = []
+
+    class _RecordingClient:
+        async def async_post(self, path, body, timeout_s=None):
+            gen_calls.append((path, body))
+            _, g_err = await worker._generate_core(
+                session,
+                list(body["input_ids"]),
+                body.get("sampling_params"),
+                (body.get("rlinf") or {}).get("prev_kept_len"),
+                {
+                    k: v
+                    for k, v in body.items()
+                    if k not in ("rlinf", "input_ids", "sampling_params")
+                },
+            )
+            assert g_err is None
+            return {"output_ids": [10, 11, 104]}
+
+    client = SessionServerClient(["http://127.0.0.1:1"], 30.0, 4.0)
+    client._clients[0] = _RecordingClient()
+    prompt_ids_gen = [900, 101, 102, 102, 103, 901]
+    asyncio.run(
+        client.generate(
+            1, "s1", prompt_ids_gen, image_data=[img1], image_spans=[[2, 4]]
+        )
+    )
+    assert gen_calls[-1][1]["image_spans"] == [[2, 4]]
+    assert gen_calls[-1][1]["image_data"] == [base64.b64encode(img1).decode("ascii")]
+    assert forwarded_bodies[-1]["sampling_params"]["custom_params"] == {
+        IMAGE_SPANS_PARAM: [[2, 4]]
+    }
+
+    _, err_corrupt = asyncio.run(
+        worker._generate_core(
+            session,
+            prompt_ids_gen,
+            None,
+            None,
+            {"image_data": [b"corrupt"], "image_spans": [[2, 4]]},
+        )
+    )
+    assert err_corrupt[0] == 400 and "Invalid image payload" in err_corrupt[1]
+
+    _, err_width = asyncio.run(
+        worker._generate_core(
+            session,
+            [900, 101, 102, 103, 901],
+            None,
+            None,
+            {"image_data": [img1], "image_spans": [[2, 3]]},
+        )
+    )
+    assert err_width[0] == 400 and "patch width" in err_width[1]
+
+    worker._verify_assembly = True
+    _, err_verify = asyncio.run(
+        worker._generate_core(
+            session,
+            prompt_ids_gen,
+            None,
+            None,
+            {"image_data": [img1], "image_spans": [[2, 4]]},
+        )
+    )
+    assert err_verify[0] == 400 and "verify_assembly" in err_verify[1]
+    worker._verify_assembly = False
+
+    worker._multimodal_ctx = None
+    _, err_disabled = asyncio.run(
+        worker._generate_core(
+            session,
+            prompt_ids_gen,
+            None,
+            None,
+            {"image_data": [img1], "image_spans": [[2, 4]]},
+        )
+    )
+    assert err_disabled[0] == 400 and "align_multimodal_inputs" in err_disabled[1]
+    worker._multimodal_ctx = ctx
+
+    worker._max_seq_length = len(rendered2.input_ids) + 4
+    too_long, err_room = asyncio.run(
+        worker._generate_core(
+            session, rendered2.input_ids, None, None, image_info=info2
+        )
+    )
+    assert too_long is None and err_room[0] == 400
+    worker._max_seq_length = 4096
+
+    async def abort_forward(body, rk, tn):
+        return {"output_ids": [10], "meta_info": {"finish_reason": {"type": "abort"}}}
+
+    worker._forward_generate = abort_forward
+    _, err_abort = asyncio.run(
+        worker._generate_core(
+            session, rendered1.input_ids, None, None, image_info=info1
+        )
+    )
+    assert err_abort[0] == 503
+
+    async def bad_ver_forward(body, rk, tn):
+        return {
+            "output_ids": [10, 11],
+            "meta_info": {
+                "finish_reason": {"type": "stop"},
+                "rollout_weight_versions": [1],
+                "output_token_logprobs": [[-0.1, 10], [-0.2, 11]],
+                "weight_version": 1,
+            },
+        }
+
+    worker._forward_generate = bad_ver_forward
+    _, err_ver = asyncio.run(
+        worker._generate_core(
+            session, rendered1.input_ids, None, None, image_info=info1
+        )
+    )
+    assert err_ver[0] == 500 and "policy version" in err_ver[1]
+
+    assert asyncio.run(worker._close_session("s1", {})).status_code == 200
+    assert session.turns[0].is_end is True
+    assert session.turns[1].continues_prev is True
+    assert session.extra_fields_train == {"idx_to_sub_traj": [0, 0, 0]}
+
+
+def test_assemble_group_payload_rehydrates_dedup_images_and_folds_turns():
+    from rlinf.workers.rollout.session_server.assembly import (
+        assemble_group_payload,
+        fold_continuous_turns,
+    )
+    from rlinf.workers.rollout.session_server.payload import (
+        GroupPayload,
+        PayloadPart,
+        routing_key_for,
+    )
+
+    p0 = torch.full((4, 3), 1.0)
+    g0 = torch.tensor([[1, 2, 2]])
+    parts = [
+        PayloadPart(
+            group_id=1,
+            traj_index=0,
+            turn_index=0,
+            input_ids=[1, 10, 10, 2, 5],
+            output_ids=[6],
+            logprobs=[-0.5],
+            version_start=1,
+            weight_version=1,
+            finish_reason={"type": "stop"},
+            image_input={
+                "digests": ["d0"],
+                "image_spans": [[1, 3]],
+                "new_images": {"d0": (p0, g0)},
+            },
+            token_weight_versions=[1],
+        ),
+        PayloadPart(
+            group_id=1,
+            traj_index=0,
+            turn_index=1,
+            input_ids=[1, 10, 10, 2, 5],
+            output_ids=[6, 7],
+            logprobs=[-0.1, -0.2],
+            version_start=1,
+            weight_version=1,
+            finish_reason={"type": "stop"},
+            image_input={"digests": ["d0"], "image_spans": [[1, 3]], "new_images": {}},
+            token_weight_versions=[1, 1],
+        ),
+        PayloadPart(
+            group_id=1,
+            traj_index=0,
+            turn_index=2,
+            input_ids=[1, 10, 10, 2, 5, 6, 7, 8],
+            output_ids=[9],
+            logprobs=[-0.3],
+            version_start=1,
+            weight_version=1,
+            finish_reason={"type": "stop"},
+            image_input={"digests": ["d0"], "image_spans": [[1, 3]], "new_images": {}},
+            token_weight_versions=[1],
+        ),
+        PayloadPart(
+            group_id=1,
+            traj_index=0,
+            turn_index=-1,
+            input_ids=[],
+            output_ids=[],
+            logprobs=None,
+            version_start=0,
+            weight_version=0,
+            finish_reason={},
+            last=True,
+            rewards=[1.0],
+            verdicts={
+                0: {
+                    "kept_lens": {1: 2, 2: 1},
+                    "continues_prev": {0: False, 1: False, 2: True},
+                    "is_end": {1: False, 2: True},
+                    "not_training": {0: True},
+                    "masked_turns": [2],
+                    "extra_fields_train": {},
+                }
+            },
+        ),
+    ]
+    assembled = assemble_group_payload(GroupPayload(group_id=1, parts=parts), True)
+    assert assembled.num_sequence == 2
+    assert assembled.response_mask == [[True, True], [False]]
+    assert len(assembled.multi_modal_inputs) == 2
+    assert assembled.multi_modal_inputs[0]["mm_token_type_ids"].tolist() == [
+        0,
+        1,
+        1,
+        0,
+        0,
+        0,
+        0,
+    ]
+
+    # Respects max_seq_length: 9 tokens fits in 64, splits at 8.
+    folded = fold_continuous_turns(assembled, max_seq_length=64)
+    assert folded.num_sequence == 1
+    assert folded.response_mask == [[True, True, False, False]]
+    assert folded.extra_fields_turn == {
+        "rollout_weight_versions": [[1, 1]],
+        "generate_calls": [2],
+    }
+    assert folded.multi_modal_inputs[0]["mm_token_type_ids"].tolist() == [
+        0,
+        1,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]
+    unfolded = fold_continuous_turns(assembled, max_seq_length=8)
+    assert unfolded.num_sequence == 2
+
+    # Routing granularity keys.
+    assert routing_key_for(7, 3, 8, "group") == 7
+    assert routing_key_for(7, 3, 8, "half_group") == 14
+    assert routing_key_for(7, 4, 8, "half_group") == 15
+    assert routing_key_for(7, 5, 8, "trajectory") == 61
+
+    partial_versions = [
+        PayloadPart(
+            group_id=1,
+            traj_index=0,
+            turn_index=0,
+            input_ids=[1],
+            output_ids=[2],
+            logprobs=[-0.1],
+            version_start=1,
+            weight_version=1,
+            finish_reason={"type": "stop"},
+            token_weight_versions=[1],
+        ),
+        PayloadPart(
+            group_id=1,
+            traj_index=0,
+            turn_index=1,
+            input_ids=[1, 2],
+            output_ids=[3],
+            logprobs=[-0.2],
+            version_start=1,
+            weight_version=1,
+            finish_reason={"type": "stop"},
+            token_weight_versions=None,
+        ),
+        PayloadPart(
+            group_id=1,
+            traj_index=0,
+            turn_index=2,
+            input_ids=[],
+            output_ids=[],
+            logprobs=None,
+            version_start=0,
+            weight_version=0,
+            finish_reason={},
+            last=True,
+            rewards=[1.0],
+            verdicts={
+                0: {
+                    "kept_lens": {0: 1, 1: 1},
+                    "continues_prev": {0: False, 1: True},
+                    "is_end": {0: False, 1: True},
+                    "not_training": {},
+                    "extra_fields_train": {},
+                }
+            },
+        ),
+    ]
+    with pytest.raises(ValueError, match="sampled token versions"):
+        assemble_group_payload(GroupPayload(group_id=1, parts=partial_versions), True)
+
+
+def test_session_server_colocated_timeout_and_reward_none_validation(monkeypatch):
+    import rlinf.config as rlinf_cfg
+
+    monkeypatch.setattr(rlinf_cfg, "Cluster", lambda: object())
+    monkeypatch.setattr(
+        rlinf_cfg,
+        "ModelParallelComponentPlacement",
+        lambda cfg, cluster: SimpleNamespace(
+            is_collocated=True,
+            is_disaggregated=False,
+            rollout_num_model_instances=2,
+        ),
+    )
+    base = {
+        "cluster": {"auto_scheduler": False},
+        "runner": {"async_mode": True},
+        "reward": {"reward_type": None, "use_reward_model": False},
+        "actor": {"training_backend": "megatron"},
+        "rollout": {
+            "sglang": {"backend_type": "server"},
+            "router": {"request_timeout_secs": 3600},
+        },
+        "session_server": {
+            "enable": True,
+            "generate_timeout_s": 3600,
+            "routing_granularity": "half_group",
+            "fold_continuous_turns": True,
+        },
+    }
+    validated = validate_session_server_cfg(OmegaConf.create(base))
+    assert validated.session_server.routing_granularity == "half_group"
+
+    short_timeout = OmegaConf.create(
+        {
+            **base,
+            "session_server": {
+                "enable": True,
+                "generate_timeout_s": 600,
+            },
+        }
+    )
+    with pytest.raises(ValueError, match=">= 1800"):
+        validate_session_server_cfg(short_timeout)
+
+
+def test_session_server_abandon_turns_and_rewritten_turns_e2e(env):
+    """Abandoning failed-attempt turns and declaring chain rewrites assemble cleanly."""
+    from rlinf.workers.rollout.session_server.assembly import fold_continuous_turns
+
+    request = next_request(env)
+    group_id = request.group_ids[0]
+    sid = create_session(env, group_id, 0)
+    sid_other = create_session(env, group_id, 1)
+
+    # Attempt 1 samples 1 turn then fails mid-episode -> abandon_turns.
+    assert generate(env, sid, [10, 11, 12]).status_code == 200
+    abandon_resp = requests.post(
+        f"{env.base_url}/sessions/{sid}/abandon_turns", timeout=10
+    )
+    assert abandon_resp.status_code == 200
+    assert abandon_resp.json() == {"abandoned": 1}
+
+    # Attempt 2 samples 2 turns where turn 2 rewrites inside turn 1's output (e.g. thinking cleared).
+    first_input = [20, 21, 22]
+    first_output = generate(env, sid, first_input).json()["output_ids"]
+    second_input = first_input + first_output[:3] + [999]
+    second_output = generate(env, sid, second_input).json()["output_ids"]
+
+    close_resp = requests.post(
+        f"{env.base_url}/sessions/{sid}/close",
+        json={
+            "kept_lens": {"1": len(first_output), "2": len(second_output)},
+            "is_end": {"1": False, "2": True},
+            "rewritten_turns": [2],
+        },
+        timeout=10,
+    )
+    assert close_resp.status_code == 200
+    assert reward(env, sid, 1.0).json()["group_complete"] is False
+
+    # Complete trajectory 1 with distinct reward so reject_equal_reward admits the group.
+    other_in = [30, 31, 32]
+    other_out = generate(env, sid_other, other_in).json()["output_ids"]
+    assert close(env, sid_other, kept_lens={"0": len(other_out)}).status_code == 200
+    assert reward(env, sid_other, 0.0).json()["group_complete"] is True
+
+    payload = payload_group_item(env, group_id, timeout_s=5.0)
+    assert payload is not None
+    result = fold_continuous_turns(assemble_group_payload(payload, False))
+    assert result.num_sequence == 3
+    assert result.input_ids == [
+        first_input + first_output,
+        second_input + second_output,
+        other_in + other_out,
+    ]
+    assert result.rewards == [1.0, 1.0, 0.0]
+
+
+def test_agent_loop_session_retry_abandons_and_marks_chain_rewrite():
+    """Verify MultiAgentLoopWorker maps kept_lens, masked_turns, rewritten_turns across retries."""
+    import asyncio
+    import contextvars
+    from typing import Any
+
+    from rlinf.workers.agent.agent_loop import (
+        AgentLoopOutput,
+        MultiAgentLoopOutput,
+        MultiAgentLoopWorker,
+    )
+    from rlinf.workers.agent.session_server_client import SessionBinding
+
+    calls: list[tuple[str, Any]] = []
+
+    class _FakeClient:
+        async def abandon_turns(self, group_id, session_id):
+            calls.append(("abandon", (group_id, session_id)))
+
+    worker = MultiAgentLoopWorker.__new__(MultiAgentLoopWorker)
+    worker.session_server_client = _FakeClient()
+    binding = SessionBinding(group_id=7, traj_index=0, session_id="sid-7")
+    binding.record_turn([1, 2], [3, 4], None)  # server turn 0 (to abandon)
+    token = contextvars.ContextVar("dummy").set(None)
+    del token
+    worker._session_binding = contextvars.ContextVar("b", default=None)
+    b_tok = worker._session_binding.set(binding)
+    try:
+        asyncio.run(worker.roll_back_session_turns())
+        assert calls == [("abandon", (7, "sid-7"))]
+        assert binding.active_turn_indices() == []
+
+        binding.record_turn([10, 11], [12, 13], None)  # server turn 1
+        binding.record_turn(
+            [10, 11, 99], [14, 15], None
+        )  # server turn 2 (rewritten chain)
+
+        async def _fake_run_one_query(_ids, answer=None):
+            del answer
+            return MultiAgentLoopOutput(
+                single_turn_outputs=[
+                    AgentLoopOutput(
+                        prompt_ids=[10, 11],
+                        response_ids=[12, 13],
+                        response_mask=[1, 1],
+                        is_end=False,
+                        reward_score=1.0,
+                        extra_fields={"chain_id": 1},
+                    ),
+                    AgentLoopOutput(
+                        prompt_ids=[10, 11, 99],
+                        response_ids=[14, 15],
+                        response_mask=[0, 0],
+                        is_end=True,
+                        reward_score=1.0,
+                        extra_fields={"chain_id": 2},
+                    ),
+                ]
+            )
+
+        worker.run_one_query = _fake_run_one_query
+        output, close_fields, rew = asyncio.run(
+            worker.run_session_trajectory(binding, [10, 11], "{}")
+        )
+        assert len(output.single_turn_outputs) == 2
+        assert rew == 1.0
+        assert close_fields["kept_lens"] == {1: 2, 2: 2}
+        assert close_fields["is_end"] == {1: False, 2: True}
+        assert close_fields["masked_turns"] == [2]
+        assert close_fields["rewritten_turns"] == [2]
+    finally:
+        worker._session_binding.reset(b_tok)
+
+
+def test_session_server_version_bounds_and_record_token_weight_versions_flag():
+    """_generate_core must return version_start/version_end and honor record_token_weight_versions."""
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from omegaconf import OmegaConf
+
+    from rlinf.workers.rollout.session_server.server_worker import (
+        SessionServerWorker,
+        _GroupState,
+        _SessionState,
+    )
+
+    def _run_case(record_token_weight_versions: bool):
+        worker = SessionServerWorker.__new__(SessionServerWorker)
+        worker._cfg = OmegaConf.create(
+            {
+                "rollout": {
+                    "record_token_weight_versions": record_token_weight_versions,
+                    "sglang": {},
+                },
+                "runner": {"seq_length": 4096},
+                "session_server": {"minimum_output_tokens": 16},
+                "algorithm": {"loss_scales": ["agent_level"]},
+            }
+        )
+        worker._max_seq_length = 4096
+        worker._minimum_output_tokens = 16
+        worker._multimodal_ctx = None
+        worker._return_logprob = True
+        worker._verify_assembly = False
+        worker._routing_granularity = "group"
+        worker._loaded_versions = [2]
+        worker._metrics = {
+            "session_server/prefix_rewritten": 0,
+            "session_server/prefix_continuous": 0,
+        }
+        worker._sampling_params = {"max_new_tokens": 64}
+        worker._groups = {1: _GroupState(group_id=1, task_name="rpent", group_size=1)}
+        worker._reported_sessions = {}
+        emitted_parts = []
+        worker._emit_part = AsyncMock(
+            side_effect=lambda sess, part: emitted_parts.append(part)
+        )
+        worker._maybe_finalize = AsyncMock(return_value=False)
+
+        async def fake_forward(body, routing_key, task_name):
+            del body, routing_key, task_name
+            return {
+                "output_ids": [10, 11, 104],
+                "meta_info": {
+                    "finish_reason": {"type": "stop"},
+                    "rollout_weight_versions": [2, 3, 3],
+                    "output_token_logprobs": [[-0.1, 10], [-0.2, 11], [-0.3, 104]],
+                    "weight_version": 3,
+                },
+            }
+
+        worker._forward_generate = fake_forward
+        session = _SessionState(
+            session_id="s-ver", group_id=1, traj_index=0, entry="raw"
+        )
+        worker._sessions = {"s-ver": session}
+        res, err = asyncio.run(worker._generate_core(session, [1, 2, 3], None, None))
+        assert err is None
+        return res, emitted_parts[-1]
+
+    res_true, part_true = _run_case(True)
+    assert res_true["version_start"] == 2
+    assert res_true["version_end"] == 3
+    assert part_true.version_start == 2
+    assert part_true.weight_version == 3
+    assert part_true.token_weight_versions == [2, 3, 3]
+    assert "meta_info" not in res_true
+
+    res_false, part_false = _run_case(False)
+    assert res_false["version_start"] == 2
+    assert res_false["version_end"] == 3
+    assert part_false.version_start == 2
+    assert part_false.weight_version == 3
+    assert part_false.token_weight_versions is None
+    assert "meta_info" not in res_false
+
+
+def test_collocated_router_registration_before_offload(monkeypatch):
+    """Collocated registration must run before rollout.offload_engine, and worker init must defer primary offload."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from omegaconf import OmegaConf
+
+    from rlinf.runners.async_agent_runner import AsyncAgentRunner
+
+    events = []
+
+    class _Handle:
+        def __init__(self, value=None):
+            self._value = value
+
+        def wait(self):
+            return self._value
+
+    class _FakeRollout:
+        def init_worker(self):
+            events.append("rollout.init_worker")
+            return _Handle()
+
+        def get_server_url(self):
+            events.append("rollout.get_server_url")
+            return _Handle(["http://10.0.0.1:30001", "http://10.0.0.1:30002"])
+
+        def offload_engine(self):
+            events.append("rollout.offload_engine")
+            return _Handle()
+
+    class _FakeRouter:
+        def init_router(self):
+            events.append("router.init_router")
+            return _Handle()
+
+        def register_server(self, url):
+            events.append(f"router.register_server:{url}")
+            return _Handle({"is_healthy": True})
+
+        def get_router_url(self):
+            events.append("router.get_router_url")
+            return _Handle(["http://10.0.0.1:30000"])
+
+    class _FakeServer:
+        def serve(self, router_url, out_ch, payload_chs):
+            events.append(f"session.serve:{router_url}")
+            return _Handle()
+
+        def wait_until_serving(self):
+            events.append("session.wait_until_serving")
+            return _Handle()
+
+        def get_server_address(self):
+            return _Handle(["10.0.0.1:8030"])
+
+    class _FakeAgentLoop:
+        def init_worker(self, *args, **kwargs):
+            events.append("agentloop.init_worker")
+            return _Handle()
+
+    runner = AsyncAgentRunner.__new__(AsyncAgentRunner)
+    runner.cfg = OmegaConf.create(
+        {
+            "runner": {"resume_dir": "existing"},
+            "session_server": {
+                "generate_timeout_s": 3600,
+                "payload_put_timeout_s": 30,
+                "keep_alive_s": 15,
+                "per_task": {},
+            },
+        }
+    )
+    runner.is_collocated = True
+    runner.use_pre_process_policy = True
+    runner.rollout = _FakeRollout()
+    runner.solid_rollouts = {}
+    runner.tool_workers = {}
+    runner._session_servers = [_FakeServer()]
+    runner._session_router = _FakeRouter()
+    runner._session_payload_channels = [[]]
+    runner._session_serve_handles = []
+    runner.agent_output_channel = object()
+    runner.agent_loop = _FakeAgentLoop()
+    runner.generate_input_channel = object()
+    runner.generate_output_channel = object()
+    runner.tool_channel_info_map = {}
+    runner.tool_name_map = {}
+    runner.tool_output_channel = object()
+    runner.solid_generate_input_channels = {}
+
+    runner.init_rollout_workers()
+
+    reg1 = events.index("router.register_server:http://10.0.0.1:30001")
+    reg2 = events.index("router.register_server:http://10.0.0.1:30002")
+    offloads = [i for i, e in enumerate(events) if e == "rollout.offload_engine"]
+    serve = events.index("session.serve:http://10.0.0.1:30000")
+    agent = events.index("agentloop.init_worker")
+    assert len(offloads) == 1
+    assert reg1 < reg2 < offloads[0] < serve < agent
+
+    # Verify SGLangWorker.init_worker() deferral on primary vs solid/disabled rollouts.
+    import rlinf.workers.rollout.sglang.sglang_worker as sglang_worker_mod
+
+    for is_primary, session_enabled, expect_offload in [
+        (True, True, False),
+        (False, True, True),
+        (True, False, True),
+    ]:
+        w = object.__new__(sglang_worker_mod.SGLangWorker)
+        w._rank = 0
+        w._cfg = OmegaConf.create({"rollout": {"sglang": {"backend_type": "server"}}})
+        w._cfg_rollout = SimpleNamespace(
+            sglang=OmegaConf.create({"backend_type": "server"}),
+            validate_weight=False,
+        )
+        w._is_primary_rollout = is_primary
+        w._session_server_enabled = session_enabled
+        w.weight_reload = "sync"
+        w._use_auto_scheduler = False
+        w._placement = SimpleNamespace(
+            is_collocated=True,
+            rollout_num_model_instances=1,
+            rollout_nnodes_per_model_instance=1,
+            rollout_model_instance_id=lambda rank: 0,
+        )
+        w._worker_address = "addr"
+        w.acquire_free_port = lambda: 40000
+        w.log_info = lambda msg: None
+        w.log_error = lambda msg: None
+        w._build_server_args = lambda: {}
+        w.offload_engine = AsyncMock()
+        fake_backend = SimpleNamespace(initialize=AsyncMock())
+        monkeypatch.setattr(
+            sglang_worker_mod, "make_backend", lambda *a, **k: fake_backend
+        )
+
+        asyncio.run(w.init_worker())
+        assert w.offload_engine.await_count == (1 if expect_offload else 0)

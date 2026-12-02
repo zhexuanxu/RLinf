@@ -17,7 +17,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import random
+import struct
 import time
 from collections import Counter
 from contextlib import nullcontext
@@ -26,7 +29,219 @@ from uuid import uuid4
 
 import httpx
 from omegaconf import DictConfig, OmegaConf
-from robots.rl.protocol.sim_client import SimPoolClient, SimPoolClientError
+
+try:
+    from robots.rl.protocol.sim_client import SimPoolClient, SimPoolClientError
+except ModuleNotFoundError:
+    _BINARY_EXECUTE_MEDIA_TYPE = "application/vnd.rpent.execute+octet-stream"
+
+    class SimPoolClientError(RuntimeError):
+        """Typed infrastructure error raised by fallback ``SimPoolClient``."""
+
+        def __init__(self, message: str, *, kind: str) -> None:
+            super().__init__(message)
+            self.kind = kind
+
+    def _retry_delay_s(attempt: int, base_s: float = 2.0, cap_s: float = 30.0) -> float:
+        return min(cap_s, base_s * (2**attempt)) * random.uniform(0.8, 1.2)
+
+    def _unpack_execute_response(payload: bytes) -> tuple[dict[str, Any], list[bytes]]:
+        mv = memoryview(payload)
+        total = len(mv)
+        if total < 8:
+            raise ValueError("Truncated binary execute response")
+        (meta_len,) = struct.unpack_from("!I", mv, 0)
+        pos = 4 + meta_len
+        if pos + 4 > total:
+            raise ValueError("Truncated binary execute metadata")
+        meta = json.loads(bytes(mv[4:pos]).decode("utf-8"))
+        (n_images,) = struct.unpack_from("!I", mv, pos)
+        pos += 4
+        images: list[bytes] = []
+        for idx in range(n_images):
+            if pos + 4 > total:
+                raise ValueError(f"Truncated binary execute image header {idx}")
+            (img_len,) = struct.unpack_from("!I", mv, pos)
+            pos += 4
+            if pos + img_len > total:
+                raise ValueError(f"Truncated binary execute image {idx}")
+            images.append(bytes(mv[pos : pos + img_len]))
+            pos += img_len
+        if pos != total:
+            raise ValueError(
+                f"Malformed binary execute response: {total - pos} trailing bytes"
+            )
+        return meta, images
+
+    def _decode_binary_or_json_images(
+        resp: httpx.Response,
+    ) -> tuple[dict[str, Any], list[bytes]]:
+        if _BINARY_EXECUTE_MEDIA_TYPE in resp.headers.get("content-type", ""):
+            return _unpack_execute_response(resp.content)
+        data = resp.json()
+        images = [base64.b64decode(b64) for b64 in data.get("images_b64") or ()]
+        return data, images
+
+    class SimPoolClient:
+        """Fallback async HTTP client compatible with legacy RPent SimPoolServer."""
+
+        def __init__(
+            self,
+            http_client: httpx.AsyncClient,
+            *,
+            close_timeout_s: float = 30.0,
+        ) -> None:
+            self._client = http_client
+            self._close_timeout_s = close_timeout_s
+
+        async def open_session(
+            self,
+            endpoint: str,
+            task: dict[str, Any],
+            *,
+            cohort_id: str | None = None,
+            max_episode_steps: int = 10000,
+            image_size: int | None = None,
+            max_actions_per_call: int = 3,
+            reasoning: bool = True,
+            include_jaw_mm: bool = True,
+            record_artifacts: bool = False,
+            output_dir: str | None = None,
+            max_infra_retries: int = 0,
+            retry_base_s: float = 2.0,
+            open_timeout_s: float | None = None,
+        ) -> tuple[dict[str, Any], list[bytes]]:
+            """Open a simulator session across ``fallback_seeds`` with binary/JSON decode."""
+            base_seed = task.get("seed", task.get("init_state_id"))
+            seeds = [base_seed, *(task.get("fallback_seeds") or ())]
+            env_name = str(task.get("environment") or "")
+            url = f"{endpoint.rstrip('/')}/sessions/open"
+            last_exc: Exception | None = None
+            post_kwargs: dict[str, Any] = {}
+            if open_timeout_s is not None:
+                post_kwargs["timeout"] = httpx.Timeout(
+                    connect=30.0, read=float(open_timeout_s), write=120.0, pool=60.0
+                )
+
+            for infra_attempt in range(max_infra_retries + 1):
+                for seed in seeds:
+                    attempt_task = dict(task)
+                    if seed is not None:
+                        attempt_task["seed"] = seed
+                        if "init_state_id" in attempt_task and env_name != "robodojo":
+                            attempt_task["init_state_id"] = seed
+                    payload: dict[str, Any] = {
+                        "task": attempt_task,
+                        "max_episode_steps": max_episode_steps,
+                        "max_actions_per_call": max_actions_per_call,
+                        "reasoning": reasoning,
+                        "record_artifacts": record_artifacts,
+                        "output_dir": (
+                            output_dir if (record_artifacts and output_dir) else None
+                        ),
+                    }
+                    if image_size is not None:
+                        payload["image_size"] = int(image_size)
+                    if include_jaw_mm:
+                        payload["include_jaw_mm"] = True
+                    if cohort_id is not None:
+                        payload["cohort_id"] = cohort_id
+                    try:
+                        resp = await self._client.post(
+                            url,
+                            json=payload,
+                            headers={"Accept": _BINARY_EXECUTE_MEDIA_TYPE},
+                            **post_kwargs,
+                        )
+                        if resp.status_code >= 400:
+                            raise httpx.HTTPStatusError(
+                                f"HTTP {resp.status_code} on {url}: {resp.text[:300]}",
+                                request=resp.request,
+                                response=resp,
+                            )
+                        return _decode_binary_or_json_images(resp)
+                    except (httpx.HTTPError, OSError, ValueError) as exc:
+                        last_exc = exc
+                if infra_attempt < max_infra_retries:
+                    await asyncio.sleep(
+                        _retry_delay_s(infra_attempt, base_s=retry_base_s)
+                    )
+
+            label = task.get("task_name") or task.get("suite") or env_name or "unknown"
+            err_detail = (
+                f"{type(last_exc).__name__}: {last_exc}"
+                if last_exc is not None
+                else "unknown error"
+            )
+            raise SimPoolClientError(
+                f"SimPoolServer open failed for {label}: {err_detail}",
+                kind="env_setup",
+            ) from last_exc
+
+        async def execute(
+            self,
+            endpoint: str,
+            session_id: str,
+            name: str,
+            arguments: dict[str, Any],
+        ) -> tuple[dict[str, Any], list[bytes]]:
+            """Execute a single tool call over binary or JSON HTTP."""
+            url = f"{endpoint.rstrip('/')}/sessions/{session_id}/execute"
+            try:
+                resp = await self._client.post(
+                    url,
+                    json={"name": name, "arguments": arguments},
+                    headers={"Accept": _BINARY_EXECUTE_MEDIA_TYPE},
+                )
+                if resp.status_code >= 400:
+                    raise httpx.HTTPStatusError(
+                        f"HTTP {resp.status_code} on {url}: {resp.text[:300]}",
+                        request=resp.request,
+                        response=resp,
+                    )
+                return _decode_binary_or_json_images(resp)
+            except (httpx.HTTPError, OSError, ValueError) as exc:
+                raise SimPoolClientError(
+                    f"SimPoolServer execute failed ({name}): {type(exc).__name__}: {exc}",
+                    kind="tool_infrastructure",
+                ) from exc
+
+        async def close_session(self, endpoint: str, session_id: str) -> None:
+            """Best-effort close of a simulator session."""
+            await self._client.post(
+                f"{endpoint.rstrip('/')}/sessions/{session_id}/close",
+                json={},
+                timeout=self._close_timeout_s,
+            )
+
+        async def close_cohort(self, endpoint: str, cohort_id: str) -> dict[str, Any]:
+            resp = await self._client.post(
+                f"{endpoint.rstrip('/')}/cohorts/{cohort_id}/close",
+                json={},
+                timeout=self._close_timeout_s,
+            )
+            resp.raise_for_status()
+            return resp.json()
+
+        async def health(self, endpoint: str) -> dict[str, Any]:
+            resp = await self._client.get(
+                f"{endpoint.rstrip('/')}/health",
+                timeout=self._close_timeout_s,
+            )
+            resp.raise_for_status()
+            return resp.json()
+
+        async def lifecycle(
+            self, endpoint: str, action: str, *, timeout_s: float = 300.0
+        ) -> dict[str, Any]:
+            resp = await self._client.post(
+                f"{endpoint.rstrip('/')}/pool/{action}",
+                json={},
+                timeout=timeout_s,
+            )
+            resp.raise_for_status()
+            return resp.json()
+
 
 from rlinf.agents.rpent.cohort import SyncCohortCoordinator
 from rlinf.agents.rpent.history import (
@@ -42,6 +257,7 @@ from rlinf.config import rollout_aligns_multimodal_inputs
 from rlinf.data.schema.reasoning_requests import RolloutRequest
 from rlinf.data.schema.reasoning_results import DynamicRolloutResult
 from rlinf.scheduler import Channel
+from rlinf.utils.http_client import HTTPStatusError
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.utils.precision import torch_dtype_from_precision
 from rlinf.workers.agent.agent_loop import (
@@ -146,6 +362,9 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             "termination_reason",
             "episode_id",
             "elapsed_s",
+            "generate_s",
+            "sim_execute_s",
+            "chains",
             "turns",
             "infra_retries",
             "infra_retry_errors",
@@ -336,17 +555,23 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         if (align_enabled and images)
                         else None,
                     )
-                except RuntimeError as exc:
+                except (RuntimeError, HTTPStatusError) as exc:
                     msg = str(exc)
                     if "synchronous_oversample_drop" in msg:
                         raise asyncio.CancelledError(msg) from exc
                     if (
-                        "context_length_exceeded" in msg
+                        (
+                            "context_length_exceeded" in msg
+                            or "minimum_output_tokens" in msg
+                        )
                         and overflow_attempt == 0
                         and conv.maybe_compact(current_tokens=seq_limit, force=True)
                     ):
                         continue
-                    if "context_length_exceeded" in msg:
+                    if (
+                        "context_length_exceeded" in msg
+                        or "minimum_output_tokens" in msg
+                    ):
                         return None, [], {}, "context_length_exceeded", weight_version
                     raise RPentEpisodeError(
                         f"Rollout generate failed: {msg}", kind="model_transport"
@@ -365,7 +590,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
 
                 multimodal = (
                     build_turn_multimodal_inputs(rendered, len(response_ids))
-                    if (align_enabled and images)
+                    if (align_enabled and images and self.session_server_client is None)
                     else None
                 )
 
@@ -395,8 +620,12 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         turn_version_start = min(weight_versions)
                         turn_version_end = max(weight_versions)
                     else:
-                        turn_version_start = generated.get("version_start")
-                        turn_version_end = generated.get("version_end")
+                        turn_version_start = generated.get(
+                            "version_start", generated.get("weight_version")
+                        )
+                        turn_version_end = generated.get(
+                            "version_end", generated.get("weight_version")
+                        )
 
                 response_text, calls, message = await self._parse_response(
                     response_ids, conv.tools, turn_idx
@@ -404,6 +633,12 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                 history.record(messages, conv.tools, prompt_ids, response_ids, message)
                 commit_history()
 
+                raw_finish = generated.get("finish_reason", "stop")
+                finish = (
+                    str(raw_finish.get("type", "stop"))
+                    if isinstance(raw_finish, dict)
+                    else str(raw_finish)
+                )
                 turn_output = AgentLoopOutput(
                     prompt_ids=prompt_ids,
                     response_ids=response_ids,
@@ -413,7 +648,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                     multi_modal_inputs=multimodal,
                     version_start=turn_version_start,
                     version_end=turn_version_end,
-                    is_end=generated.get("finish_reason") == "stop",
+                    is_end=(finish == "stop"),
                     extra_fields={
                         "turn_id": turn_idx,
                         "tool_names": [call["name"] for call in calls],
@@ -426,7 +661,6 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         ),
                     },
                 )
-                finish = generated.get("finish_reason", "stop")
                 return turn_output, calls, message, finish, weight_version
 
         return None, [], {}, "context_length_exceeded", weight_version
@@ -443,7 +677,10 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         async with (
             self._episode_sem if self._episode_sem is not None else nullcontext()
         ):
+            sim_open_started = time.monotonic()
             opened, initial_images = await self._open_session(client, endpoint, task)
+            sim_execute_s = max(0.0, time.monotonic() - sim_open_started)
+            generate_s = 0.0
             sid = opened["session_id"]
             conv = EpisodeConversation(
                 system_prompt=opened["system_prompt"],
@@ -506,6 +743,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                     # if a single generate call spanned a weight version bump, cap its
                     # active charge so training pauses never trigger spurious timeouts.
                     sample_dt = max(0.0, time.monotonic() - sample_started)
+                    generate_s += sample_dt
                     if (
                         turn_output is not None
                         and turn_output.version_start is not None
@@ -550,6 +788,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                         reason = err_kind
                         break
 
+                    sim_step_started = time.monotonic()
                     try:
                         executed, images = await sim_client.execute(
                             endpoint, sid, calls[0]["name"], args
@@ -559,6 +798,8 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                             f"Tool {calls[0]['name']} failed on {endpoint}: {exc}",
                             kind="tool_transport",
                         ) from exc
+                    finally:
+                        sim_execute_s += max(0.0, time.monotonic() - sim_step_started)
 
                     if executed.get("infrastructure_error"):
                         raise RPentEpisodeError(
@@ -584,12 +825,15 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                     elif done:
                         reason = "terminated"
             finally:
+                sim_close_started = time.monotonic()
                 try:
                     await asyncio.wait_for(
                         self._close_session(client, endpoint, sid), timeout=15.0
                     )
                 except BaseException:
                     pass
+                finally:
+                    sim_execute_s += max(0.0, time.monotonic() - sim_close_started)
 
         if not turns:
             raise RPentEpisodeError(
@@ -604,7 +848,10 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         max_seq_len = None if raw_seq_len is None else int(raw_seq_len)
         output_turns = (
             merge_prefix_turns(turns, max_seq_length=max_seq_len)
-            if self.cfg.agentloop.get("merge_prefix_turns", True)
+            if (
+                self.session_server_client is None
+                and self.cfg.agentloop.get("merge_prefix_turns", True)
+            )
             else turns
         )
         return MultiAgentLoopOutput(
@@ -619,6 +866,9 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                 "termination_reason": "success" if success else reason,
                 "episode_id": episode_id,
                 "elapsed_s": time.monotonic() - started,
+                "generate_s": generate_s,
+                "sim_execute_s": sim_execute_s,
+                "chains": len({t.extra_fields.get("chain_id") for t in turns}),
                 "turns": len(turns),
             },
         )
@@ -641,7 +891,11 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                 )
                 if attempt == retries:
                     runner_cfg = self.cfg.get("runner", None)
-                    is_sync = True if runner_cfg is None else runner_cfg.get("synchronous", True)
+                    is_sync = (
+                        True
+                        if runner_cfg is None
+                        else runner_cfg.get("synchronous", True)
+                    )
                     if not is_sync:
                         self.log_warning(
                             f"Discarding async RPent group after {retries + 1} failed attempts "
@@ -654,6 +908,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                             f"kind={exc.kind}); propagating error: {exc!r}"
                         )
                     raise
+                await self.roll_back_session_turns()
                 delay = (
                     min(base_backoff * (2**attempt), 30.0) * random.uniform(0.8, 1.2)
                     if base_backoff > 0.0
@@ -712,21 +967,34 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
     # ------------------------------------------------------------------
 
     def gen_extra_fields(self, task_results, answer):
+        idx_to_sub_traj = [
+            0 for result in task_results for _ in result.single_turn_outputs
+        ]
+        if self.session_server_client is not None:
+            return None, None, None, {"idx_to_sub_traj": idx_to_sub_traj}
         turn, traj, _group, train = super().gen_extra_fields(task_results, answer)
         if turn and "rollout_weight_versions" in turn:
             vals = turn["rollout_weight_versions"]
             if any(v is None for v in vals):
                 turn.pop("rollout_weight_versions", None)
         group = {"task": episode_task(answer)}
-        train["idx_to_sub_traj"] = [
-            0 for result in task_results for _ in result.single_turn_outputs
-        ]
+        train["idx_to_sub_traj"] = idx_to_sub_traj
         return turn, traj, group, train
 
-    def get_rollout_metrics(self, rollout_result: DynamicRolloutResult):
-        successes = rollout_result.extra_fields_traj["success"]
-        envs = rollout_result.extra_fields_traj["environment"]
-        retry_errors = rollout_result.extra_fields_traj["infra_retry_errors"]
+    def _compute_episode_metrics(
+        self,
+        *,
+        successes: list[Any],
+        envs: list[Any],
+        retry_errors: list[Any],
+        turns: list[Any],
+        chains: list[Any],
+        elapsed_s: list[Any],
+        generate_s: list[Any],
+        sim_execute_s: list[Any],
+        num_rows: int,
+    ) -> dict[str, Any]:
+        """Compute per-group RPent episode and timing metrics shared across transports."""
         counts = Counter(error["kind"] for errors in retry_errors for error in errors)
         episodes = len(successes)
         metrics: dict[str, Any] = {
@@ -735,11 +1003,12 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             "__sum__/rpent/infra_retry_episodes": sum(map(bool, retry_errors)),
             "__mean__/rpent/success_rate": (sum(successes), episodes),
             "__sum__/rpent/episodes": episodes,
-            "__mean__/rpent/turns": (
-                sum(rollout_result.extra_fields_traj["turns"]),
-                episodes,
-            ),
-            "__mean__/rpent/rows": (rollout_result.num_sequence, episodes),
+            "__mean__/rpent/turns": (sum(turns), episodes),
+            "__mean__/rpent/rows": (num_rows, episodes),
+            "__mean__/rpent/chains": (sum(chains), episodes),
+            "__mean__/rpent/time/episode_s": (sum(elapsed_s), episodes),
+            "__mean__/rpent/time/generate_s": (sum(generate_s), episodes),
+            "__mean__/rpent/time/sim_execute_s": (sum(sim_execute_s), episodes),
         }
         for env in sorted(set(envs)):
             env_succ = [s for s, e in zip(successes, envs, strict=True) if e == env]
@@ -750,6 +1019,44 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         for kind in _RETRY_KINDS:
             metrics[f"__mean__/rpent/infra_retries/{kind}"] = (counts[kind], episodes)
         return metrics
+
+    def get_rollout_metrics(self, rollout_result: DynamicRolloutResult):
+        traj = rollout_result.extra_fields_traj
+        episodes = len(traj["success"])
+        return self._compute_episode_metrics(
+            successes=traj["success"],
+            envs=traj["environment"],
+            retry_errors=traj["infra_retry_errors"],
+            turns=traj["turns"],
+            chains=traj.get("chains") or [0] * episodes,
+            elapsed_s=traj.get("elapsed_s") or [0.0] * episodes,
+            generate_s=traj.get("generate_s") or [0.0] * episodes,
+            sim_execute_s=traj.get("sim_execute_s") or [0.0] * episodes,
+            num_rows=rollout_result.num_sequence,
+        )
+
+    def get_session_group_metrics(
+        self, task_results: list[MultiAgentLoopOutput], answer: Any
+    ) -> dict:
+        del answer
+        return self._compute_episode_metrics(
+            successes=[r.extra_fields["success"] for r in task_results],
+            envs=[r.extra_fields["environment"] for r in task_results],
+            retry_errors=[
+                r.extra_fields.get("infra_retry_errors", []) for r in task_results
+            ],
+            turns=[
+                r.extra_fields.get("turns", len(r.single_turn_outputs))
+                for r in task_results
+            ],
+            chains=[r.extra_fields.get("chains", 1) for r in task_results],
+            elapsed_s=[r.extra_fields.get("elapsed_s", 0.0) for r in task_results],
+            generate_s=[r.extra_fields.get("generate_s", 0.0) for r in task_results],
+            sim_execute_s=[
+                r.extra_fields.get("sim_execute_s", 0.0) for r in task_results
+            ],
+            num_rows=sum(len(r.single_turn_outputs) for r in task_results),
+        )
 
     def post_process_metric(
         self, agent_metrics_list: list[dict], *, gather_workers: bool = True

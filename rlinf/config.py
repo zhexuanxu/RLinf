@@ -402,6 +402,9 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
                 "Aligned multimodal rollouts require the default SGLang rollout worker, "
                 f"got rollout.sglang.serving_mode={serving_mode!r}."
             )
+        from rlinf.workers.rollout.sglang_server_args import validate_sglang_config
+
+        validate_sglang_config(cfg)
         return cfg
 
     def validate_vllm_cfg(cfg):
@@ -466,22 +469,22 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
                     "Qwen3.5 does not support an external draft checkpoint; "
                     f"expected {cfg.model.model_path!r}, got {draft_path!r}."
                 )
-                if not load_mtp:
-                    assert algorithm is None and draft_path is None, (
-                        "Qwen3.5 speculative decoding requires load_mtp=True; "
-                        f"got algorithm={algorithm!r}, draft={draft_path!r}."
-                    )
-                if load_mtp:
-                    assert algorithm is None or algorithm.upper() in (
+                spec_enabled = (
+                    algorithm is not None and str(algorithm).upper() != "NONE"
+                )
+                if load_mtp or spec_enabled:
+                    assert algorithm is None or str(algorithm).upper() in (
                         "NEXTN",
                         "EAGLE",
                     ), (
-                        "actor.model.load_mtp=True requires NEXTN or its EAGLE "
+                        "Qwen3.5 speculative decoding requires NEXTN or its EAGLE "
                         f"alias, got speculative_algorithm={algorithm!r}."
                     )
-                    mamba_strategy = cfg.sglang.get("mamba_scheduler_strategy")
-                    if mamba_strategy is None:
-                        mamba_strategy = "no_buffer"
+                    mamba_strategy = (
+                        cfg.sglang.get("mamba_scheduler_strategy")
+                        or cfg.sglang.get("mamba_radix_cache_strategy")
+                        or "no_buffer"
+                    )
                     defaults = {
                         "speculative_algorithm": "NEXTN",
                         "speculative_draft_model_path": cfg.model.model_path,
@@ -493,6 +496,17 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
                     for name, value in defaults.items():
                         if cfg.sglang.get(name) is None:
                             cfg.sglang[name] = value
+                    if (
+                        not load_mtp
+                        and mamba_strategy == "no_buffer"
+                        and not cfg.sglang.get("disable_radix_cache", False)
+                    ):
+                        raise ValueError(
+                            "Inference-only MTP (actor.model.load_mtp=False) with prefix "
+                            "caching enabled requires mamba_scheduler_strategy='extra_buffer' "
+                            "(or mamba_radix_cache_strategy='extra_buffer') to avoid severe "
+                            "throughput degradation on hybrid Mamba/GDN models."
+                        )
 
         else:
             if qwen_megatron and load_mtp:
@@ -626,7 +640,9 @@ def validate_model_cfg_by_hf_config(cfg, hf_model_path, hf_config=None):
         if cfg.model.head_dim is not None:
             cfg.model.kv_channels = cfg.model.head_dim
         if model_type == "qwen3_5":
-            cfg.model.attention_output_gate = hf_config.attn_output_gate
+            cfg.model.attention_output_gate = getattr(
+                hf_config, "attn_output_gate", False
+            )
             for key in (
                 "linear_conv_kernel_dim",
                 "linear_key_head_dim",
@@ -2469,18 +2485,6 @@ def _validate_steam_ensemble_cfg(actor_cfg: DictConfig) -> None:
 
 
 def validate_reasoning_cfg(cfg: DictConfig) -> DictConfig:
-    chunk_size = cfg.actor.model.get("lm_head_chunk_size", 0)
-    if type(chunk_size) is not int or chunk_size < 0:
-        raise ValueError("actor.model.lm_head_chunk_size must be a nonnegative integer")
-    if chunk_size:
-        if cfg.actor.training_backend != "megatron" or not OmegaConf.select(
-            cfg, "agentloop.is_dynamic_rollout_batch", default=False
-        ):
-            raise ValueError(
-                "actor.model.lm_head_chunk_size requires a dynamic Megatron agent batch"
-            )
-        if cfg.algorithm.get("entropy_bonus", 0) != 0:
-            raise ValueError("Chunked LM head supports entropy for logging only")
     assert cfg.algorithm.recompute_logprobs or cfg.rollout.return_logprobs, (
         "One of `algorithm.recompute_logprobs` or `rollout.return_logprobs` must be True to compute `prev_logprobs`."
     )
@@ -2770,7 +2774,12 @@ def validate_rpent_async_cfg(cfg: DictConfig) -> DictConfig:
                 "actor.model.lm_head_chunk_size bounds vocabulary projection memory."
             )
         if (
-            OmegaConf.select(cfg, "agentloop.merge_prefix_turns", default=True)
+            (
+                OmegaConf.select(cfg, "agentloop.merge_prefix_turns", default=True)
+                or OmegaConf.select(
+                    cfg, "session_server.fold_continuous_turns", default=False
+                )
+            )
             and OmegaConf.select(cfg, "actor.training_backend", default=None)
             == "megatron"
             and OmegaConf.select(cfg, "actor.model", default=None) is not None
@@ -2780,9 +2789,9 @@ def validate_rpent_async_cfg(cfg: DictConfig) -> DictConfig:
             <= 0
         ):
             raise ValueError(
-                "RPent merge_prefix_turns=True on Megatron requires "
-                "actor.model.lm_head_chunk_size > 0 to bound multi-turn vocabulary "
-                "projection memory."
+                "RPent turn folding (merge_prefix_turns or session_server.fold_continuous_turns) "
+                "on Megatron requires actor.model.lm_head_chunk_size > 0 to bound multi-turn "
+                "vocabulary projection memory."
             )
     if not cfg.runner.get("async_mode", False):
         return cfg
@@ -2983,6 +2992,15 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             if task_settings.get("generate_timeout_s", None) is None:
                 task_settings.generate_timeout_s = session_cfg.generate_timeout_s
         session_cfg.verify_assembly = bool(session_cfg.get("verify_assembly", False))
+        session_cfg.fold_continuous_turns = bool(
+            session_cfg.get("fold_continuous_turns", False)
+        )
+        session_cfg.routing_granularity = str(
+            session_cfg.get("routing_granularity", "group")
+        )
+        session_cfg.minimum_output_tokens = int(
+            session_cfg.get("minimum_output_tokens", 0)
+        )
         # Checked before the conversion: dict() of anything else raises a
         # TypeError naming the call, not the config key.
         chat_template_kwargs = session_cfg.get("chat_template_kwargs", None)
@@ -3001,10 +3019,33 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
     reward_type = (
         reward_cfg.get("reward_type", None) if reward_cfg is not None else None
     )
-    if reward_type != "searchr1":
+    if reward_type not in (None, "searchr1"):
         raise ValueError(
-            f"session_server.enable requires reward.reward_type 'searchr1', "
+            f"session_server.enable supports reward.reward_type 'searchr1' or None, "
             f"found {reward_type!r}."
+        )
+    if reward_cfg is not None and reward_cfg.get("use_reward_model", False):
+        raise ValueError(
+            "session_server.enable does not support reward.use_reward_model=True."
+        )
+    if cfg.session_server.routing_granularity not in (
+        "group",
+        "half_group",
+        "trajectory",
+    ):
+        raise ValueError(
+            "session_server.routing_granularity must be 'group', 'half_group', or "
+            f"'trajectory', found {cfg.session_server.routing_granularity!r}."
+        )
+    if cfg.session_server.minimum_output_tokens < 0:
+        raise ValueError(
+            "session_server.minimum_output_tokens must be >= 0, found "
+            f"{cfg.session_server.minimum_output_tokens}."
+        )
+    if cfg.session_server.verify_assembly and cfg.session_server.fold_continuous_turns:
+        raise ValueError(
+            "session_server.verify_assembly=True cannot be combined with "
+            "session_server.fold_continuous_turns=True."
         )
     if not cfg.runner.get("async_mode", False):
         raise ValueError(
@@ -3137,6 +3178,15 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             "reuse an idle connection the engine's uvicorn has already "
             "closed (an ECONNRESET race)."
         )
+    sglang_cfg = OmegaConf.select(cfg, "rollout.sglang", default=None)
+    if sglang_cfg is not None:
+        from rlinf.workers.rollout.sglang_server_args import validate_env
+
+        validate_env(
+            sglang_cfg.get("env", None),
+            backend_type=sglang_cfg.get("backend_type", "engine"),
+            session_server_enabled=True,
+        )
     try:
         import sglang_router  # noqa: F401
     except ImportError:
@@ -3151,6 +3201,18 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             f"{cfg.session_server.payload_shards}."
         )
     component_placement = ModelParallelComponentPlacement(cfg, Cluster())
+    if component_placement.is_collocated and (
+        min(generate_timeouts) < 1800.0
+        or float(cfg.rollout.router.request_timeout_secs) < 1800.0
+    ):
+        raise ValueError(
+            "Collocated async training with session_server.enable=True requires "
+            "session_server.generate_timeout_s (and every per_task timeout) >= 1800 "
+            "and rollout.router.request_timeout_secs >= 1800 so in-flight HTTP "
+            "/generate requests survive pause/offload, actor training, and weight sync "
+            f"(found min(generate_timeouts)={min(generate_timeouts)}, "
+            f"request_timeout_secs={cfg.rollout.router.request_timeout_secs})."
+        )
     if component_placement.rollout_num_model_instances == 1:
         logging.warning(
             "session_server.enable with a single rollout instance: the "
@@ -3309,9 +3371,41 @@ def validate_multimodal_learner_cfg(cfg: DictConfig) -> None:
         raise ValueError(
             "Aligned multimodal rollouts require agentloop.is_dynamic_rollout_batch=True."
         )
-    if OmegaConf.select(cfg, "session_server.enable", default=False):
+    if OmegaConf.select(
+        cfg, "session_server.enable", default=False
+    ) and OmegaConf.select(cfg, "session_server.verify_assembly", default=False):
         raise ValueError(
-            "Aligned multimodal rollouts are not supported with session_server.enable=True."
+            "Aligned multimodal rollouts are not supported with session_server.verify_assembly=True."
+        )
+
+
+def _validate_lm_head_chunk_size(cfg: DictConfig) -> None:
+    chunk_size = OmegaConf.select(cfg, "actor.model.lm_head_chunk_size", default=0)
+    if chunk_size is None:
+        chunk_size = 0
+    if type(chunk_size) is not int or chunk_size < 0:
+        raise ValueError("actor.model.lm_head_chunk_size must be a nonnegative integer")
+    if chunk_size:
+        task_type = OmegaConf.select(cfg, "runner.task_type", default=None)
+        training_backend = OmegaConf.select(cfg, "actor.training_backend", default=None)
+        if training_backend != "megatron" or task_type not in (
+            "reasoning",
+            "coding_online_rl",
+        ):
+            raise ValueError(
+                "actor.model.lm_head_chunk_size is supported only for Megatron RL "
+                f"tasks, got training_backend={training_backend!r}, "
+                f"task_type={task_type!r}"
+            )
+        if OmegaConf.select(cfg, "algorithm.entropy_bonus", default=0) != 0:
+            raise ValueError("Chunked LM head supports entropy for logging only")
+
+    critic_chunk_size = OmegaConf.select(
+        cfg, "critic.model.lm_head_chunk_size", default=0
+    )
+    if critic_chunk_size is not None and critic_chunk_size != 0:
+        raise ValueError(
+            "critic.model.lm_head_chunk_size is not supported for critic models"
         )
 
 
@@ -3360,6 +3454,7 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
     assert cfg.runner.task_type in SUPPORTED_TASK_TYPE, (
         f"task_type must be one of {SUPPORTED_TASK_TYPE}"
     )
+    _validate_lm_head_chunk_size(cfg)
     actor_hf_config = None
     actor_hf_path = None
     if OmegaConf.select(

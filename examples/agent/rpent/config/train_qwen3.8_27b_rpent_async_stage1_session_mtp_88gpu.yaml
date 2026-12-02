@@ -1,0 +1,48 @@
+# Stage 1 (88-GPU): Colocated Async GRPO + Multimodal SessionServer + SGLangRouter + Decoupled NEXTN MTP
+# Inherits Stage-1 4-env placement, concurrency (67 inflight / 195 buffered), quotas, and datasets from
+# train_qwen3.8_27b_rpent_async_grpo_stage1_4env_88gpu, overlaying SessionServer and NEXTN MTP.
+defaults:
+  - train_qwen3.8_27b_rpent_async_grpo_stage1_4env_88gpu
+  - _self_
+
+runner:
+  experiment_name: rpent-qwen3.8-27b-async-stage1-session-mtp-88gpu
+
+agentloop:
+  mask_truncated_turn: true
+  merge_prefix_turns: false
+  history_compaction:
+    max_tokens: null
+    max_fraction: 0.80
+
+rollout:
+  tensor_parallel_size: 4
+  gpu_memory_utilization: 0.75
+  sglang:
+    enable_weights_cpu_backup: false
+    mamba_scheduler_strategy: extra_buffer
+    speculative_algorithm: NEXTN
+    speculative_num_steps: 3
+    speculative_eagle_topk: 1
+    speculative_num_draft_tokens: 4
+  router:
+    type: sglang
+    policy: cache_aware
+    assignment_mode: min_load
+    request_timeout_secs: 3600
+    max_idle_secs: 900
+    disable_health_check: true
+    disable_retries: true
+
+session_server:
+  enable: true
+  num_servers: 4
+  payload_shards: 2
+  generate_timeout_s: 3600
+  engine_keep_alive_s: 120
+  keep_alive_s: 15
+  routing_granularity: half_group
+  fold_continuous_turns: true
+
+reward:
+  reward_type: null
