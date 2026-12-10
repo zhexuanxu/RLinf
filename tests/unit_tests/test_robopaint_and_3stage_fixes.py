@@ -661,7 +661,7 @@ def test_80gpu_stage2_and_stage3_schedule_and_actor_only_handoff(tmp_path) -> No
     _, save_145, end_145 = check_progress(145, 145, 0, int(cfg_s2.runner.save_interval), 0)
     assert save_145 is True and end_145 is True
 
-    assert int(cfg_s3.runner.max_steps) == 225
+    assert int(cfg_s3.runner.max_steps) == 200
     assert int(cfg_s3.runner.save_interval) == 10
     assert bool(cfg_s3.rollout_buffer.difficulty_sampler.enabled) is True
     assert bool(cfg_s3.tools.rpent.store_images_on_disk) is True
@@ -669,20 +669,21 @@ def test_80gpu_stage2_and_stage3_schedule_and_actor_only_handoff(tmp_path) -> No
     assert any("robopaint/stage2/train.jsonl" in p for p in rp_s3)
     assert any("robopaint/stage3/train.jsonl" in p for p in rp_s3)
     assert not any("robopaint/stage1/train.jsonl" in p for p in rp_s3)
-    _, save_225, end_225 = check_progress(225, 225, 0, int(cfg_s3.runner.save_interval), 0)
-    assert save_225 is True and end_225 is True
+    _, save_200, end_200 = check_progress(200, 200, 0, int(cfg_s3.runner.save_interval), 0)
+    assert save_200 is True and end_200 is True
 
-    # Actor-only handoff dir (symlink actor/, omit data/data.pt) preserves global_step & isolates buffer state.
-    src_ckpt = tmp_path / "stage1" / "checkpoints" / "global_step_65"
-    (src_ckpt / "actor").mkdir(parents=True)
-    (src_ckpt / "data").mkdir(parents=True)
-    (src_ckpt / "data" / "data.pt").write_bytes(b"stale-5env-dataloader")
+    # Actor-only handoff dirs (symlink actor/, omit data/data.pt) preserve global_step & isolate buffer state.
+    for handoff_step in (65, 120):
+        src_ckpt = tmp_path / f"src_{handoff_step}" / "checkpoints" / f"global_step_{handoff_step}"
+        (src_ckpt / "actor").mkdir(parents=True)
+        (src_ckpt / "data").mkdir(parents=True)
+        (src_ckpt / "data" / "data.pt").write_bytes(b"stale-prev-stage-dataloader")
 
-    handoff = tmp_path / "handoff_s1_to_s2" / "global_step_65"
-    handoff.mkdir(parents=True)
-    (handoff / "actor").symlink_to(src_ckpt / "actor")
-    assert not (handoff / "data" / "data.pt").exists()
-    assert parse_global_step_from_checkpoint_path(handoff) == 65
+        handoff = tmp_path / f"handoff_{handoff_step}" / f"global_step_{handoff_step}"
+        handoff.mkdir(parents=True)
+        (handoff / "actor").symlink_to(src_ckpt / "actor")
+        assert not (handoff / "data" / "data.pt").exists()
+        assert parse_global_step_from_checkpoint_path(handoff) == handoff_step
 
     warnings: list[str] = []
     buf_worker = object.__new__(RolloutBufferWorker)
@@ -693,7 +694,7 @@ def test_80gpu_stage2_and_stage3_schedule_and_actor_only_handoff(tmp_path) -> No
         task_samplers={},
         release_step=0,
     )
-    asyncio.run(buf_worker.load_checkpoint(str(handoff / "data"), start_step=65))
+    asyncio.run(buf_worker.load_checkpoint(str(handoff / "data"), start_step=120))
     assert len(warnings) == 1 and "starts from the beginning" in warnings[0]
     assert buf_worker.buffer.release_step == 0
 

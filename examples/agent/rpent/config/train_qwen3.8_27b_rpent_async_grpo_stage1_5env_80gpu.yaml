@@ -1,4 +1,4 @@
-# Stage 1 (Steps 1-80): Single-Arm 6-DoF Foundation + RoboPaint Stage 1 — 5-Env 80-GPU PEAR Async RL
+# Stage 1 (Steps 1-65; max_steps: 80 ceiling, finalized at global_step_65 for Stage 2 handoff): Single-Arm 6-DoF Foundation + RoboPaint Stage 1 — 5-Env 80-GPU PEAR Async RL
 # Total: 64x H100 (8 rollout/training nodes, 32x TP=2 SGLang / TP=4 CP=2 DP=8 Megatron) + 16x H100 (2 env nodes)
 #
 # Unified conflict-free ports:

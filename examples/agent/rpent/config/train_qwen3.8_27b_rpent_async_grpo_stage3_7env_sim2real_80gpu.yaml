@@ -1,4 +1,4 @@
-# Stage 3 (Steps 146-225): Sim2Real Hardening & Annealing + RoboPaint Stage 2+3 — 7-Env 80-GPU PEAR Async RL
+# Stage 3 (Steps 121-200; resumed from Stage 2 actor-only global_step_120): Sim2Real Hardening & Annealing + RoboPaint Stage 2+3 — 7-Env 80-GPU PEAR Async RL
 # Total: 64x H100 (8 rollout/training nodes, 32x TP=2 SGLang / TP=4 CP=2 DP=8 Megatron) + 16x H100 (2 simulator nodes, PEAR 1-slot + CUDA MPS)
 #
 # Launch simulator pools with Stage 3 Sim2Real flags enabled:
@@ -29,7 +29,7 @@ cluster:
 
 runner:
   experiment_name: rpent-qwen3.8-27b-async-grpo-stage3-7env-sim2real-80gpu
-  max_steps: 225
+  max_steps: 200
   save_interval: 10
 
 actor:

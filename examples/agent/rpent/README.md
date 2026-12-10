@@ -20,6 +20,9 @@ This example trains Vision-Language-Action reasoning models (`Qwen3.5-4B` throug
 
 | Config | Model / Scale | Mode | Simulators | Key Parallelism & Batching |
 | :--- | :--- | :--- | :--- | :--- |
+| `train_qwen3.8_27b_rpent_async_grpo_stage1_5env_80gpu.yaml` | **27B** (`8` RL nodes = `64× H100` + `2` Env nodes = `16× H100`) | **Collocated Async GRPO** | Stage 1 (`Steps 1–65`): 5 envs (`robolab`, `robopaint` S1, `maniskill`, `libero`, `metaworld`) | Rollout `32× TP=2` (`mamba_full_memory_ratio=0.65`, Least-Inflight affinity), Actor `TP=4, CP=2, DP=8`, `1,112` PEAR 1-slot workers, `max_inflight/buffered=134/256` |
+| `train_qwen3.8_27b_rpent_async_grpo_stage2_7env_80gpu.yaml` | **27B** (`64× H100` RL + `16× H100` Env) | **Collocated Async GRPO** | Stage 2 (`Steps 66–120`): all 7 envs (`+robotwin, +robodojo`, `libero+libero_10`, `robopaint` S1+S2) | `HierarchicalDifficultySampler` enabled, `888` symmetric 2-node PEAR 1-slot workers, `max_inflight/buffered=104/256` |
+| `train_qwen3.8_27b_rpent_async_grpo_stage3_7env_sim2real_80gpu.yaml` | **27B** (`64× H100` RL + `16× H100` Env) | **Collocated Async GRPO** | Stage 3 (`Steps 121–200`): 7-Env Sim2Real (`robopaint` S2+S3 isolated from visual perturbation) | `max_steps=200`, `RPENT_SIM2REAL_CONFIG=stage3` + `RPENT_ROBOLAB_RANDOMIZE_SHOULDER=1`, `max_inflight/buffered=98/256` |
 | `train_qwen3.8_27b_rpent_async_grpo_stage1_5env_64gpu.yaml` | **27B** (`6` RL nodes = `48× H100` + `2` Env nodes = `16× H100`) | **Collocated Async GRPO** | Stage 1: 5 envs (`robolab`, `robopaint` S1, `maniskill`, `libero`, `metaworld`) | PEAR 1-slot + CUDA MPS (`84w` RoboLab + `1,028w` fast/EGL = `1,112` slots), `bs=128 × G=8`, `max_inflight/buffered=134/256` |
 | `train_qwen3.8_27b_rpent_async_grpo_stage1_5env_72gpu.yaml` | **27B** (`48× H100` RL + `23× H100` Env) | **Collocated Async GRPO** | Stage 1: 5 envs | PEAR 3-node (`1,158` slots), `max_inflight/buffered=137/256` |
 | `train_qwen3.8_27b_rpent_async_grpo_stage2_7env_72gpu.yaml` | **27B** (`48× H100` RL + `23× H100` Env) | **Collocated Async GRPO** | Stage 2: all 7 envs (`+robotwin, +robodojo`, `robopaint` S1+S2) | `HierarchicalDifficultySampler` enabled, `max_inflight/buffered=129/256` |
@@ -87,14 +90,18 @@ PYTHONPATH="${RPENT_ROOT}/repos/RPent" \
   --config /path/to/sim_services_5env_h100.yaml
 ```
 
-### 3. Launch 6-Node 27B 5-Env Collocated Async GRPO
+### 3. Launch 80-GPU (8 RL Nodes + 2 Env Nodes) 27B 3-Stage Curriculum
 
-Start a 6-node (`48× H100`) Ray cluster pinning the control-plane interface (`--node-ip-address=<control_ip>`) and `ulimit -n 1048576`, then run on the head node:
+Deploy the symmetric 2-node (`16× H100`) simulator pools and compute-head `SimPoolRouter`s from `RPent/tools/rl/sim_services_pear80_stage{1_5env,2_7env,3_7env_sim2real}_h100.example.yaml` and `RPent/tools/rl/sim_routers_pear80_7env.example.yaml`.
+
+Start an 8-node (`64× H100`) Ray cluster pinning the control-plane interface (`--node-ip-address=<control_ip>`), sizing Plasma object store to `--object-store-memory=400000000000` (400 GB/node), and redirecting temporary / Triton caches to RAM tmpfs (`TMPDIR=/path/to/shm/tmp`, `TRITON_CACHE_DIR=/path/to/shm/triton`) with `ulimit -n 1048576`:
 
 ```bash
 ulimit -n 1048576
+export TMPDIR=/path/to/shm/tmp
+export TRITON_CACHE_DIR=/path/to/shm/triton
 export RPENT_ROOT=/path/to/rpent_ppo
-export RPENT_ENV_HOST=<DEDICATED_SIM_NODE_IP>
+export RPENT_ENV_HOST=<ROUTER_HEAD_IP>
 export RPENT_MODEL_PATH="${RPENT_ROOT}/models/Qwen3.8-27B"
 export RLINF_TIMEOUT=28800
 export RAY_ADDRESS="<HEAD_CONTROL_IP>:6379"
@@ -108,11 +115,36 @@ export NO_PROXY="127.0.0.1,localhost,<CLUSTER_CIDR>"
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
 
 export PATH="/opt/venv/reason/bin:/usr/local/cuda/bin:${PATH}"
-export LD_LIBRARY_PATH="/usr/local/cuda/compat:/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64"
+export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64"
 export PYTHONPATH="${RPENT_ROOT}/envs/rl-overlay:${RPENT_ROOT}/repos/RLinf:${RPENT_ROOT}/repos/RPent:/opt/venv/reason/Megatron-LM"
 
+# Stage 1 (Steps 1 -> 65, 5-Env Foundation, 1,112 simulator slots):
 python examples/agent/rpent/train.py \
-  --config-name train_qwen3.8_27b_rpent_async_grpo_stage2_6env_88gpu
+  --config-name train_qwen3.8_27b_rpent_async_grpo_stage1_5env_80gpu \
+  rpent_algo=tis
+
+# Cross-Stage Handoff Rule (Stage 1 -> Stage 2 at global_step_65, Stage 2 -> Stage 3 at global_step_120):
+# Symlink ONLY `actor/` (omit `data/data.pt`) so Megatron inherits model weights + FP32 HDO master params
+# & Adam momentum while RolloutBuffer freshly initializes per-task DataLoaders and difficulty samplers:
+mkdir -p "${RPENT_ROOT}/runs/rpent-qwen3.8-27b-async-grpo-stage2-7env-80gpu/handoff_from_stage1/global_step_65"
+ln -s "${RPENT_ROOT}/runs/rpent-qwen3.8-27b-async-grpo-stage1-5env-80gpu/checkpoints/global_step_65/actor" \
+      "${RPENT_ROOT}/runs/rpent-qwen3.8-27b-async-grpo-stage2-7env-80gpu/handoff_from_stage1/global_step_65/actor"
+
+# Stage 2 (Steps 66 -> 120, 7-Env + LIBERO-10 + RoboPaint S1+S2, 888 simulator slots):
+python examples/agent/rpent/train.py \
+  --config-name train_qwen3.8_27b_rpent_async_grpo_stage2_7env_80gpu \
+  rpent_algo=tis \
+  runner.resume_dir="${RPENT_ROOT}/runs/rpent-qwen3.8-27b-async-grpo-stage2-7env-80gpu/handoff_from_stage1/global_step_65"
+
+# Stage 3 (Steps 121 -> 200, 7-Env Sim2Real + RoboPaint S2+S3, cold-restarted Stage 3 Sim2Real env pools):
+mkdir -p "${RPENT_ROOT}/runs/rpent-qwen3.8-27b-async-grpo-stage3-7env-sim2real-80gpu/handoff_from_stage2/global_step_120"
+ln -s "${RPENT_ROOT}/runs/rpent-qwen3.8-27b-async-grpo-stage2-7env-80gpu/checkpoints/global_step_120/actor" \
+      "${RPENT_ROOT}/runs/rpent-qwen3.8-27b-async-grpo-stage3-7env-sim2real-80gpu/handoff_from_stage2/global_step_120/actor"
+
+python examples/agent/rpent/train.py \
+  --config-name train_qwen3.8_27b_rpent_async_grpo_stage3_7env_sim2real_80gpu \
+  rpent_algo=tis \
+  runner.resume_dir="${RPENT_ROOT}/runs/rpent-qwen3.8-27b-async-grpo-stage3-7env-sim2real-80gpu/handoff_from_stage2/global_step_120"
 ```
 
 For single-node 8-GPU 4B training (sync or async):
@@ -126,7 +158,7 @@ RPENT_ROOT=/path/to/rpent_ppo RPENT_MODEL_PATH=/path/to/Qwen3.5-4B-SFT \
 
 ## Run RoboPaint
 
-Use the RPent simulator service to train on a versioned RoboPaint catalog. Set `ROBOPAINT_DATASET_ROOT` on each simulator worker to the shared dataset root. Each catalog row identifies the dataset version, reference path and SHA-256. Stage 2 also identifies a subject mask. The worker verifies both assets before opening Unity. Follow the [RPent simulator setup](https://github.com/zhexuanxu/RPent/blob/rpent-harness-v2/robots/rl/README.md) for the renderer and dedicated reward service.
+Use the RPent simulator service to train on a versioned RoboPaint catalog. Set `ROBOPAINT_DATASET_ROOT` on each simulator worker to the shared dataset root. Each catalog row identifies the dataset version, reference path and SHA-256. Stage 2 also identifies a subject mask. The worker verifies both assets before opening Unity. Follow the [RPent simulator setup](https://github.com/zhexuanxu/RPent/blob/harness-v2-rl/robots/rl/README.md) for the renderer and dedicated reward service.
 
 ### Check One Reference
 
@@ -206,7 +238,7 @@ Before increasing the synchronous sampling batch size above the rollout batch si
 
 ## General Engineering Guide: Scaling to 27B+ Multi-Node Multimodal Async GRPO
 
-The issues below are **general, recurring failure modes** when scaling multimodal embodied RL to 27B+ dense models across multi-node 80 GB GPUs and heterogeneous 5-simulator pools. Every fix below is built into `rpent-harness-v2`.
+The issues below are **general, recurring failure modes** when scaling multimodal embodied RL to 27B+ dense models across multi-node 80 GB GPUs and heterogeneous 5–7 simulator pools. Every fix below is built into `harness-v2-rl`.
 
 ### 1. Collocated Weight-Sync OOM at `Rollout TP=1`
 
@@ -281,7 +313,7 @@ The issues below are **general, recurring failure modes** when scaling multimoda
 | **`GenerateInput` `SIGABRT: Too many open files`** | Multi-node Ray/Gloo channels + concurrent HTTP connections open `>1,400` FDs, exceeding container default `ulimit -n 1024`. | Set `ulimit -n 1048576` in Ray node startup, training launch scripts, and simulator supervisors. |
 | **`httpx.RemoteProtocolError: Server disconnected`** | Default `httpx` `keepalive_expiry=5.0` raced with `uvicorn`'s `timeout_keep_alive=5`. | `RPentAgentLoopWorker._client()` sets `keepalive_expiry=30.0` (strictly below RPent server's `300s`), sets `trust_env=False`, and retries transient transport failures (`max_infra_retries: 3`). |
 | **Shared BeeGFS/NFS short-reads & container `/` overlay eviction** | Concurrent module/asset reads across dozens of workers trigger short-reads; staging into `/` container overlay can cause pod eviction. | When on affected shared filesystems, stage repos/venvs/assets into `/dev/shm/rpent_ppo` (RAM tmpfs) and point Ray `--temp-dir` there. |
-| **Simulator-side issues (Vulkan `ERROR_DEVICE_LOST`, air-gapped `omniverse.toml`, IsaacSim VRAM budget, RoboLab missing contact prims, `PYTHONPATH` isolation)** | See dedicated simulator troubleshooting guide. | Follow the pre-flight checklist and pitfalls table in [`RPent/robots/rl/README.md`](https://github.com/zhexuanxu/RPent/blob/rpent-harness-v2/robots/rl/README.md). |
+| **Simulator-side issues (Vulkan `ERROR_DEVICE_LOST`, air-gapped `omniverse.toml`, IsaacSim VRAM budget, RoboLab missing contact prims, `PYTHONPATH` isolation)** | See dedicated simulator troubleshooting guide. | Follow the pre-flight checklist and pitfalls table in [`RPent/robots/rl/README.md`](https://github.com/zhexuanxu/RPent/blob/harness-v2-rl/robots/rl/README.md). |
 | **Single broken task or transient simulator HTTP 500 kills an entire multi-node async RL run** | `RPentAgentLoopWorker.run_one_query` previously re-raised `RPentEpisodeError` after exhausting retries, crashing the whole Ray training job on one bad scene/task. | In async mode (`runner.synchronous=false`), `rlinf/agents/rpent/agent_loop.py` converts post-retry `RPentEpisodeError` into `GroupDiscarded(reason=f"rpent_{exc.kind}")`, letting `RolloutBufferWorker` cleanly release the slot and schedule the next task while synchronous mode still fails fast. |
 
 ---
