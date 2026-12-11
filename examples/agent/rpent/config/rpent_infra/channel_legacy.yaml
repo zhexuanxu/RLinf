@@ -1,4 +1,9 @@
 # @package _global_
-# Legacy Channel path fallback (no overrides on top of train_qwen3.8_27b_rpent_async_base.yaml).
+# Legacy Channel path fallback on top of train_qwen3.8_27b_rpent_async_base.yaml.
 # Select via CLI override: rpent_infra=channel_legacy
-{}
+# Uses attention_backend=auto and NCCL_NVLS_ENABLE=0 so fallback works seamlessly on both cu12 and cu13.
+actor:
+  model:
+    attention_backend: auto
+  env_vars:
+    NCCL_NVLS_ENABLE: "0"
