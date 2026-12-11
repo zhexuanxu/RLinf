@@ -656,7 +656,9 @@ def test_spec_v2_dynamic_batch_and_dp_balance_loss_invariance():
 def test_cluster_sigusr1_handler_survives_dashboardless_list_actors_failure(monkeypatch):
     """Dashboardless Ray setups raise in list_actors(); SIGUSR1 teardown must still exit."""
     import logging
+
     import pytest
+
     import rlinf.scheduler.cluster.cluster as cluster_mod
 
     cluster = cluster_mod.Cluster.__new__(cluster_mod.Cluster)
@@ -686,6 +688,7 @@ def test_cluster_sigusr1_handler_survives_dashboardless_list_actors_failure(monk
 def test_agent_runner_registers_session_servers_before_collocated_offload():
     """With session servers enabled, init_rollout_workers must not offload before router registration."""
     from types import SimpleNamespace
+
     from rlinf.runners.agent_runner import AgentRunner
 
     events: list[str] = []
@@ -755,6 +758,7 @@ def test_assemble_delivery_folds_continuous_turns_and_preserves_rollout_logprobs
     turns when session_server.fold_continuous_turns=True and keep rollout_logprobs when
     rollout.return_logprobs=True + algorithm.recompute_logprobs=True (3-policy TIS)."""
     from omegaconf import OmegaConf
+
     from rlinf.data.schema.reasoning_results import GroupDelivery, PayloadRef
     from rlinf.workers.rollout.session_server.assembly import receive_rollout_result
     from rlinf.workers.rollout.session_server.payload import GroupPayload, PayloadPart
@@ -865,6 +869,7 @@ def test_ragged_model_inputs_keeps_aligned_mode_for_dummy_only_microbatch(monkey
     """Dummy-only microbatches (multi_modal_inputs=[None, None]) under aligned mode must stay
     on ragged_multimodal_inputs rather than falling back to REPLAY_FORMAT ragged_qwen_vl_inputs."""
     from omegaconf import OmegaConf
+
     import rlinf.hybrid_engines.megatron.multimodal_inputs as mm_in_mod
     from rlinf.workers.megatron_worker import DynamicMegatronBatchMixin
 
@@ -900,6 +905,7 @@ def test_ragged_model_inputs_keeps_aligned_mode_for_dummy_only_microbatch(monkey
 def test_160gpu_yaml_megatron_fusion_and_ddp_overrides_wired():
     """Verify 160-GPU Stage-1 YAML places Megatron fusion under actor.model and DDP overlap under actor.optim."""
     from pathlib import Path
+
     from omegaconf import OmegaConf
 
     cfg_path = (
@@ -922,6 +928,7 @@ def test_dynamic_batch_size_passes_balance_by_flops(monkeypatch):
     """DynamicMegatronBatchMixin.run_forward_backward must enable FLOP-weighted dynamic packing."""
     from contextlib import nullcontext
     from types import SimpleNamespace
+
     import rlinf.workers.megatron_worker as mw_mod
 
     captured = {}

@@ -488,13 +488,13 @@ class MegatronModelManager:
 
         provider.finalize()
         self.provider = provider
-        ddp_kwargs = dict(
-            use_distributed_optimizer=self._cfg.optim.use_distributed_optimizer,
-            overlap_grad_reduce=self._cfg.optim.get("overlap_grad_reduce", False),
-            overlap_param_gather=self._cfg.optim.get("overlap_param_gather", False),
-            check_for_nan_in_grad=True,
-            grad_reduce_in_fp32=True,
-        )
+        ddp_kwargs = {
+            "use_distributed_optimizer": self._cfg.optim.use_distributed_optimizer,
+            "overlap_grad_reduce": self._cfg.optim.get("overlap_grad_reduce", False),
+            "overlap_param_gather": self._cfg.optim.get("overlap_param_gather", False),
+            "check_for_nan_in_grad": True,
+            "grad_reduce_in_fp32": True,
+        }
         if self._cfg.megatron.get("ddp_pad_buckets_for_high_nccl_busbw", False):
             ddp_kwargs["pad_buckets_for_high_nccl_busbw"] = True
         if self._cfg.megatron.get("ddp_average_in_collective", False):

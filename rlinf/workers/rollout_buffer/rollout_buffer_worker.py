@@ -746,7 +746,7 @@ class RolloutBuffer:
             # so fast pools cannot hoard stale groups while slow pools finish.
             max_grp = self.max_groups_per_task.get(task_name)
             if max_grp is not None and buf >= math.ceil(
-                max_grp * self.max_ready_buffer_factor
+                round(max_grp * self.max_ready_buffer_factor, 9)
             ):
                 blocked_by_buffer = True
                 continue

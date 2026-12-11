@@ -713,17 +713,8 @@ class AsyncAgentRunner(AgentRunner):
                 train_s = float(time_metrics.get("training", 0.0) or 0.0)
                 rollout_gpus = max(int(self.component_placement.rollout_world_size), 1)
                 actor_gpus = max(int(self.component_placement.actor_world_size), 1)
-                total_train_toks = sum(
-                    float(m.get("actor/train_total_tokens", 0.0) or 0.0)
-                    for m in (actor_training_metrics or ())
-                )
-                quad_seqlen_sum = sum(
-                    float(m.get("actor/train_quad_seqlen_sum", 0.0) or 0.0)
-                    for m in (actor_training_metrics or ())
-                )
-                resp_toks = sum(
-                    float(m.get("actor/train_resp_tokens", 0.0) or 0.0)
-                    for m in (actor_training_metrics or ())
+                total_train_toks, quad_seqlen_sum, resp_toks = (
+                    self._sum_train_token_stats(actor_training_metrics)
                 )
                 if step_s > 0:
                     m4_metrics["m4/ettr"] = min(1.0, (wait_s + train_s) / step_s)
@@ -798,39 +789,17 @@ class AsyncAgentRunner(AgentRunner):
                         )
                     mfu_dims = self._resolve_mfu_model_dims()
                     if mfu_dims is not None:
-                        L, H, I, V, n_h, n_kv, head_dim, is_qwen35, l_full_attn = (
-                            mfu_dims
-                        )
-                        proj_params_per_layer = (
-                            2 * H * (n_h * head_dim) + 2 * H * (n_kv * head_dim)
-                            if not is_qwen35
-                            else 4 * H * H
-                        )
-                        n_active = L * (3 * H * I + proj_params_per_layer)
-                        flops_dense = 6.0 * n_active * total_train_toks
-                        flops_attn = (
-                            12.0 * l_full_attn * (n_h * head_dim) * quad_seqlen_sum
-                        )
-                        flops_lm_head = (
-                            6.0
-                            * H
-                            * V
-                            * (resp_toks if resp_toks > 0 else total_train_toks)
-                        )
-                        total_train_flops = flops_dense + flops_attn + flops_lm_head
-                        peak_flops_per_s = actor_gpus * 989e12
-                        if train_s > 0:
-                            m4_metrics["m4/train_mfu_total"] = total_train_flops / (
-                                peak_flops_per_s * train_s
+                        m4_metrics.update(
+                            self._compute_train_mfu_metrics(
+                                mfu_dims=mfu_dims,
+                                actor_training_metrics=actor_training_metrics,
+                                total_train_toks=total_train_toks,
+                                quad_seqlen_sum=quad_seqlen_sum,
+                                resp_toks=resp_toks,
+                                actor_gpus=actor_gpus,
+                                train_s=train_s,
                             )
-                        fwd_bwd_s = sum(
-                            float(m.get("actor/phase/fwd_bwd_s", 0.0) or 0.0)
-                            for m in actor_training_metrics
                         )
-                        if fwd_bwd_s > 0:
-                            m4_metrics["m4/train_mfu_fwd_bwd"] = total_train_flops / (
-                                peak_flops_per_s * fwd_bwd_s
-                            )
                 if m4_metrics:
                     self.metric_logger.log(m4_metrics, logging_steps)
 
@@ -888,6 +857,63 @@ class AsyncAgentRunner(AgentRunner):
             except Exception as e:
                 logging.error(f"Closing the progress bar failed: {e}")
             self.metric_logger.finish()
+
+    @staticmethod
+    def _sum_train_token_stats(
+        actor_training_metrics: Optional[list[dict]],
+    ) -> tuple[float, float, float]:
+        """Sum token and quadratic sequence-length stats across all minibatches."""
+        metrics_seq = actor_training_metrics or ()
+        total_train_toks = sum(
+            float(m.get("actor/train_total_tokens", 0.0) or 0.0) for m in metrics_seq
+        )
+        quad_seqlen_sum = sum(
+            float(m.get("actor/train_quad_seqlen_sum", 0.0) or 0.0)
+            for m in metrics_seq
+        )
+        resp_toks = sum(
+            float(m.get("actor/train_resp_tokens", 0.0) or 0.0) for m in metrics_seq
+        )
+        return total_train_toks, quad_seqlen_sum, resp_toks
+
+    @staticmethod
+    def _compute_train_mfu_metrics(
+        *,
+        mfu_dims: tuple[int, int, int, int, int, int, int, bool, int],
+        actor_training_metrics: Optional[list[dict]],
+        total_train_toks: float,
+        quad_seqlen_sum: float,
+        resp_toks: float,
+        actor_gpus: int,
+        train_s: float,
+    ) -> dict[str, float]:
+        """Compute M4 training MFU metrics from resolved dims and summed minibatch stats."""
+        L, H, I, V, n_h, n_kv, head_dim, is_qwen35, l_full_attn = mfu_dims
+        proj_params_per_layer = (
+            2 * H * (n_h * head_dim) + 2 * H * (n_kv * head_dim)
+            if not is_qwen35
+            else 4 * H * H
+        )
+        n_active = L * (3 * H * I + proj_params_per_layer)
+        flops_dense = 6.0 * n_active * total_train_toks
+        flops_attn = 12.0 * l_full_attn * (n_h * head_dim) * quad_seqlen_sum
+        flops_lm_head = (
+            6.0 * H * V * (resp_toks if resp_toks > 0 else total_train_toks)
+        )
+        total_train_flops = flops_dense + flops_attn + flops_lm_head
+        peak_flops_per_s = actor_gpus * 989e12
+        out: dict[str, float] = {}
+        if train_s > 0:
+            out["m4/train_mfu_total"] = total_train_flops / (peak_flops_per_s * train_s)
+        fwd_bwd_s = sum(
+            float(m.get("actor/phase/fwd_bwd_s", 0.0) or 0.0)
+            for m in (actor_training_metrics or ())
+        )
+        if fwd_bwd_s > 0:
+            out["m4/train_mfu_fwd_bwd"] = total_train_flops / (
+                peak_flops_per_s * fwd_bwd_s
+            )
+        return out
 
     def _resolve_mfu_model_dims(
         self,

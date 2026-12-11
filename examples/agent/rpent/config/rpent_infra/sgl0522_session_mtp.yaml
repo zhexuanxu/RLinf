@@ -123,6 +123,7 @@ actor:
     attention_backend: fused  # cuDNN 9.24 Hopper FusedAttention (supports head_dim=256 + CP=2 + thd; FA4 lacks CP)
     persist_layer_norm: true
     bias_activation_fusion: true
+    bias_dropout_fusion: true
     masked_softmax_fusion: true
     apply_rope_fusion: false
     gradient_accumulation_fusion: false

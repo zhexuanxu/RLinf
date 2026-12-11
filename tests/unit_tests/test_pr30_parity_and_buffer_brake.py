@@ -745,6 +745,7 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
             assert cfg.actor.model.get("override_ddp_config", None) is None
             assert cfg.actor.model.persist_layer_norm is True
             assert cfg.actor.model.bias_activation_fusion is True
+            assert cfg.actor.model.bias_dropout_fusion is True
             assert cfg.actor.model.masked_softmax_fusion is True
             assert cfg.actor.model.apply_rope_fusion is False
             assert cfg.actor.model.gradient_accumulation_fusion is False
@@ -769,6 +770,8 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
             assert cfg.session_server.notify_trajectory_finished is False
 
         # 1-flag fallback to legacy Channel path
+        monkeypatch.delenv("PYTORCH_ALLOC_CONF", raising=False)
+        monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
         legacy_cfg = compose(
             config_name="train_qwen3.8_27b_rpent_async_grpo_stage1_5env_176gpu",
             overrides=["rpent_infra=channel_legacy"],
@@ -777,15 +780,39 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
         assert legacy_cfg.get("session_server", None) is None
         assert legacy_cfg.tools.rpent.store_images_on_disk is True
         assert legacy_cfg.rollout.tensor_parallel_size == 4
+        assert legacy_cfg.actor.model.attention_backend == "auto"
+        for role in (legacy_cfg.rollout, legacy_cfg.agentloop, legacy_cfg.actor):
+            resolved_env = OmegaConf.to_container(role.env_vars, resolve=True)
+            assert resolved_env["PYTORCH_ALLOC_CONF"] == "expandable_segments:False"
+            assert (
+                resolved_env["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:False"
+            )
+            assert resolved_env["NCCL_NVLS_ENABLE"] == "0"
 
-        # 160gpu_session_mtp also uses flat Megatron model/optim keys
+        # 160gpu_session_mtp also uses flat Megatron model/optim keys & cu13 runtime hardening
         cfg_160 = compose(
             config_name="train_qwen3.8_27b_rpent_async_grpo_stage1_5env_160gpu_session_mtp"
         )
         assert cfg_160.actor.model.get("override_transformer_config", None) is None
         assert cfg_160.actor.model.get("override_ddp_config", None) is None
+        assert cfg_160.actor.model.attention_backend == "fused"
+        assert cfg_160.actor.model.bias_dropout_fusion is True
         assert cfg_160.actor.optim.overlap_grad_reduce is True
         assert cfg_160.actor.optim.overlap_param_gather is True
+        for role in (
+            cfg_160.rollout,
+            cfg_160.agentloop,
+            cfg_160.session_server,
+            cfg_160.actor,
+        ):
+            resolved_160 = OmegaConf.to_container(role.env_vars, resolve=True)
+            assert resolved_160["PYTORCH_ALLOC_CONF"] == "expandable_segments:False"
+            assert (
+                resolved_160["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:False"
+            )
+            assert resolved_160["CUDNN_FRONTEND_CUDART_LIB_NAME"] == "libcudart.so.13"
+            assert resolved_160["NCCL_NVLS_ENABLE"] == "0"
+            assert resolved_160["RLINF_PATH_ENV_MERGE_MODE"] == "override"
 
 
 def test_env_inheritance_never_falls_back_to_reason_or_system_cuda(monkeypatch):
@@ -807,11 +834,15 @@ def test_env_inheritance_never_falls_back_to_reason_or_system_cuda(monkeypatch):
     monkeypatch.setenv("RPENT_LD_LIBRARY_PATH", custom_ld)
 
     with initialize_config_dir(config_dir=str(cfg_dir), version_base="1.1"):
-        for overrides in ([], ["rpent_infra=channel_legacy"]):
-            cfg = compose(
-                config_name="train_qwen3.8_27b_rpent_async_grpo_stage1_5env_176gpu",
-                overrides=overrides,
-            )
+        for cfg_name, overrides in (
+            ("train_qwen3.8_27b_rpent_async_grpo_stage1_5env_176gpu", []),
+            (
+                "train_qwen3.8_27b_rpent_async_grpo_stage1_5env_176gpu",
+                ["rpent_infra=channel_legacy"],
+            ),
+            ("train_qwen3.8_27b_rpent_async_grpo_stage1_5env_160gpu_session_mtp", []),
+        ):
+            cfg = compose(config_name=cfg_name, overrides=overrides)
             roles = [cfg.agentloop, cfg.rollout, cfg.actor]
             if cfg.get("session_server", None) is not None:
                 roles.append(cfg.session_server)
@@ -825,14 +856,18 @@ def test_env_inheritance_never_falls_back_to_reason_or_system_cuda(monkeypatch):
                 assert resolved["LD_LIBRARY_PATH"] == custom_ld
 
         # When only LD_LIBRARY_PATH (not RPENT_LD_LIBRARY_PATH) is exported,
-        # sgl0522_session_mtp and channel_legacy must preserve LD_LIBRARY_PATH.
+        # sgl0522_session_mtp, channel_legacy, and 160gpu_session_mtp must preserve LD_LIBRARY_PATH.
         monkeypatch.delenv("RPENT_LD_LIBRARY_PATH", raising=False)
         monkeypatch.setenv("LD_LIBRARY_PATH", custom_ld)
-        for overrides in ([], ["rpent_infra=channel_legacy"]):
-            cfg = compose(
-                config_name="train_qwen3.8_27b_rpent_async_grpo_stage1_5env_176gpu",
-                overrides=overrides,
-            )
+        for cfg_name, overrides in (
+            ("train_qwen3.8_27b_rpent_async_grpo_stage1_5env_176gpu", []),
+            (
+                "train_qwen3.8_27b_rpent_async_grpo_stage1_5env_176gpu",
+                ["rpent_infra=channel_legacy"],
+            ),
+            ("train_qwen3.8_27b_rpent_async_grpo_stage1_5env_160gpu_session_mtp", []),
+        ):
+            cfg = compose(config_name=cfg_name, overrides=overrides)
             roles = [cfg.agentloop, cfg.rollout, cfg.actor]
             if cfg.get("session_server", None) is not None:
                 roles.append(cfg.session_server)
@@ -1095,6 +1130,40 @@ def test_rollout_buffer_ready_brake_stops_fast_pool_without_blocking_slow_or_rel
     assert chosen_after is not None and reason_after is None
 
 
+def test_rollout_buffer_ready_brake_avoids_ieee754_over_ceil():
+    """IEEE 754 float noise (e.g. 50 * 1.1 == 55.00000000000001) must brake at 55, not 56."""
+    cfg = OmegaConf.create(
+        {
+            "data": {"rollout_batch_size": 60, "shuffle": False, "num_workers": 0},
+            "algorithm": {"group_size": 8},
+            "rollout_buffer": {
+                "max_inflight_groups": 120,
+                "max_buffered_groups": 200,
+                "max_ready_buffer_factor": 1.1,
+                "min_groups_per_task": {"fast": 10, "slow": 10},
+                "max_groups_per_task": {"fast": 50, "slow": 50},
+                "max_inflight_per_task": {"fast": 60, "slow": 60},
+                "max_buffered_per_task": {"fast": 100, "slow": 100},
+            },
+        }
+    )
+    ds = ConcatDataset([_DummyDataset(120, "fast"), _DummyDataset(120, "slow")])
+    buf = RolloutBuffer(cfg, ds)
+    for i in range(60):
+        buf.issue_group(i, "slow")
+    for i in range(54):
+        gid, _ = buf.issue_group(i, "fast")
+        _complete_group(buf, gid, "fast")
+    # At 54 (< 55), fast is still admissible
+    chosen, reason = buf.select_next_task()
+    assert chosen == "fast" and reason is None
+    gid55, _ = buf.issue_group(54, "fast")
+    _complete_group(buf, gid55, "fast")
+    # At 55 == exact ceil(50 * 1.1), fast must brake (not allow a 56th group)
+    chosen, reason = buf.select_next_task()
+    assert chosen is None and reason == "buffer_full"
+
+
 @pytest.mark.parametrize("bad_factor", [0.99, 0.0, -1.5, float("nan"), float("inf"), True])
 def test_rollout_buffer_ready_brake_validation_rejects_invalid_factors(
     bad_factor, monkeypatch
@@ -1186,3 +1255,118 @@ def test_p2_m4_mfu_resolves_27b_hf_config_and_sums_minibatches(tmp_path):
     # Cached on second call even if file disappears
     (hf_dir / "config.json").unlink()
     assert runner._resolve_mfu_model_dims() == dims
+
+    # Verify AsyncAgentRunner sums tokens & computes MFU across ALL n_minibatches
+    actor_training_metrics = [
+        {
+            "actor/train_total_tokens": 120_000.0,
+            "actor/train_quad_seqlen_sum": 1.2e9,
+            "actor/train_resp_tokens": 12_000.0,
+            "actor/phase/fwd_bwd_s": 10.0,
+        },
+        {
+            "actor/train_total_tokens": 180_000.0,
+            "actor/train_quad_seqlen_sum": 1.8e9,
+            "actor/train_resp_tokens": 18_000.0,
+            "actor/phase/fwd_bwd_s": 15.0,
+        },
+    ]
+    total_toks, quad_sum, resp_toks = AsyncAgentRunner._sum_train_token_stats(
+        actor_training_metrics
+    )
+    assert total_toks == pytest.approx(300_000.0)
+    assert quad_sum == pytest.approx(3.0e9)
+    assert resp_toks == pytest.approx(30_000.0)
+    mfu_both = AsyncAgentRunner._compute_train_mfu_metrics(
+        mfu_dims=dims,
+        actor_training_metrics=actor_training_metrics,
+        total_train_toks=total_toks,
+        quad_seqlen_sum=quad_sum,
+        resp_toks=resp_toks,
+        actor_gpus=16,
+        train_s=40.0,
+    )
+    mfu_last_only = AsyncAgentRunner._compute_train_mfu_metrics(
+        mfu_dims=dims,
+        actor_training_metrics=[actor_training_metrics[-1]],
+        total_train_toks=180_000.0,
+        quad_seqlen_sum=1.8e9,
+        resp_toks=18_000.0,
+        actor_gpus=16,
+        train_s=40.0,
+    )
+    # Summing both minibatches yields exactly 300k/180k = 5/3x higher total MFU than [-1] only
+    assert mfu_both["m4/train_mfu_total"] == pytest.approx(
+        mfu_last_only["m4/train_mfu_total"] * (300_000.0 / 180_000.0)
+    )
+    assert mfu_both["m4/train_mfu_fwd_bwd"] > 0.0
+
+
+def test_p0_2_session_server_leaves_task_rewards_none_for_legacy_callers():
+    """When callers omit task_reward, GroupMetadata.task_rewards must remain None."""
+
+    async def _run():
+        from rlinf.workers.rollout.session_server.turns import TurnRecord
+
+        server = object.__new__(SessionServerWorker)
+        server._cfg = OmegaConf.create(
+            {
+                "algorithm": {"group_size": 2, "loss_scales": []},
+                "rollout": {"record_token_weight_versions": False},
+            }
+        )
+        server._expected_group_size = 2
+        server._verify_assembly = False
+        server._notify_trajectory_finished = False
+        server._payload_put_timeout_s = 10.0
+        server._groups = {}
+        server._sessions = {}
+        server._reported_groups = {}
+        server._reported_sessions = {}
+        server._next_payload_shard = 0
+        server._metrics = {
+            "session_server/prefix_continuous": 0,
+            "session_server/prefix_underreported": 0,
+            "session_server/prefix_rewritten": 0,
+        }
+        out_ch = _AsyncQueueChannel()
+        server._agent_output_channel = out_ch
+
+        class _FakeWriter:
+            num_shards = 1
+
+            async def put(self, shard, group_id, part, await_completion=True, weight=0):
+                del shard, group_id, part, await_completion, weight
+                return True
+
+            def channel_for(self, shard):
+                return SimpleNamespace(name=f"payload_{shard}")
+
+        server._payload_writer = _FakeWriter()
+        sids = []
+        for idx in range(2):
+            resp = await server._create_session(
+                {
+                    "group_id": 99,
+                    "traj_index": idx,
+                    "group_size": 2,
+                    "task_name": "legacy",
+                }
+            )
+            sid = json.loads(resp.body)["session_id"]
+            sids.append(sid)
+            server._sessions[sid].turns.append(
+                TurnRecord(input_len=2, output_len=1, stopped_normally=True)
+            )
+            await server._close_session(
+                sid, {"kept_lens": {"0": 1}, "is_end": {"0": True}}
+            )
+
+        await server._reward(sids[0], {"reward": 1.0})
+        await server._reward(sids[1], {"reward": 0.0})
+        assert len(out_ch.items) == 1
+        meta: GroupMetadata = out_ch.items[0]
+        assert meta.rewards == [1.0, 0.0]
+        assert meta.task_rewards is None
+
+    asyncio.run(_run())

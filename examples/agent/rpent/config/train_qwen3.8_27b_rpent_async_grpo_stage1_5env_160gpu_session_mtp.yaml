@@ -142,12 +142,22 @@ rollout:
     LD_LIBRARY_PATH: ${oc.env:RPENT_LD_LIBRARY_PATH,${oc.env:LD_LIBRARY_PATH,/usr/lib/x86_64-linux-gnu}}
     SGLANG_ENABLE_SPEC_V2: "1"
     SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE: rlinf.hybrid_engines.sglang.multimodal.processors
+    PYTORCH_ALLOC_CONF: expandable_segments:False
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:False
+    CUDNN_FRONTEND_CUDART_LIB_NAME: libcudart.so.13
+    NCCL_NVLS_ENABLE: "0"
+    RLINF_PATH_ENV_MERGE_MODE: override
 
 agentloop:
   env_vars:
     PATH: ${oc.env:RPENT_PATH,/dev/shm/rpent_h100/envs/rlinf_sgl0522/bin:/dev/shm/rpent_h100/envs/cuda13_home/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
     CUDA_HOME: ${oc.env:CUDA_HOME,/dev/shm/rpent_h100/envs/cuda13_home}
     LD_LIBRARY_PATH: ${oc.env:RPENT_LD_LIBRARY_PATH,${oc.env:LD_LIBRARY_PATH,/usr/lib/x86_64-linux-gnu}}
+    PYTORCH_ALLOC_CONF: expandable_segments:False
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:False
+    CUDNN_FRONTEND_CUDART_LIB_NAME: libcudart.so.13
+    NCCL_NVLS_ENABLE: "0"
+    RLINF_PATH_ENV_MERGE_MODE: override
 
 session_server:
   enable: true
@@ -167,13 +177,18 @@ session_server:
   keep_alive_s: 15
   engine_keep_alive_s: 120
   env_vars:
-    PYTHONPATH: ${oc.env:RPENT_PYTHONPATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/envs/rl-overlay:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RPent:/opt/venv/reason/Megatron-LM}
+    PYTHONPATH: ${oc.env:RPENT_PYTHONPATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RPent:/dev/shm/rpent_h100/Megatron-LM}
     PATH: ${oc.env:RPENT_PATH,/dev/shm/rpent_h100/envs/rlinf_sgl0522/bin:/dev/shm/rpent_h100/envs/cuda13_home/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
     CUDA_HOME: ${oc.env:CUDA_HOME,/dev/shm/rpent_h100/envs/cuda13_home}
     LD_LIBRARY_PATH: ${oc.env:RPENT_LD_LIBRARY_PATH,${oc.env:LD_LIBRARY_PATH,/usr/lib/x86_64-linux-gnu}}
     HF_HUB_OFFLINE: "1"
     TRANSFORMERS_OFFLINE: "1"
     NO_PROXY: ${oc.env:NO_PROXY,'127.0.0.1,localhost'}
+    PYTORCH_ALLOC_CONF: expandable_segments:False
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:False
+    CUDNN_FRONTEND_CUDART_LIB_NAME: libcudart.so.13
+    NCCL_NVLS_ENABLE: "0"
+    RLINF_PATH_ENV_MERGE_MODE: override
 
 actor:
   response_only_logits: true
@@ -181,6 +196,7 @@ actor:
   multimodal:
     prefetch_batches: 0
   model:
+    attention_backend: fused
     persist_layer_norm: true
     bias_activation_fusion: true
     masked_softmax_fusion: true
@@ -194,3 +210,8 @@ actor:
     PATH: ${oc.env:RPENT_PATH,/dev/shm/rpent_h100/envs/rlinf_sgl0522/bin:/dev/shm/rpent_h100/envs/cuda13_home/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
     CUDA_HOME: ${oc.env:CUDA_HOME,/dev/shm/rpent_h100/envs/cuda13_home}
     LD_LIBRARY_PATH: ${oc.env:RPENT_LD_LIBRARY_PATH,${oc.env:LD_LIBRARY_PATH,/usr/lib/x86_64-linux-gnu}}
+    PYTORCH_ALLOC_CONF: expandable_segments:False
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:False
+    CUDNN_FRONTEND_CUDART_LIB_NAME: libcudart.so.13
+    NCCL_NVLS_ENABLE: "0"
+    RLINF_PATH_ENV_MERGE_MODE: override

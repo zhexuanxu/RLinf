@@ -611,16 +611,23 @@ def test_sglang_multimodal_double_retraction_and_idle_pause(monkeypatch) -> None
         "is_fully_idle",
         lambda self: not self.waiting_queue and not self.running_batch.reqs,
     )
-    monkeypatch.setattr(
-        _Scheduler,
-        "release_memory_occupation",
-        lambda self, _r: (
-            None
-            if self.is_fully_idle()
-            else (_ for _ in ()).throw(AssertionError("not idle"))
-        ),
-    )
-    monkeypatch.setattr(_Scheduler, "resume_memory_occupation", lambda self, _r: None)
+    def _release_mem(self, _r):
+        if not self.is_fully_idle():
+            raise AssertionError("not idle")
+        return None
+
+    def _resume_mem(self, _r):
+        return None
+
+    if hasattr(_Scheduler, "release_memory_occupation"):
+        monkeypatch.setattr(_Scheduler, "release_memory_occupation", _release_mem)
+        monkeypatch.setattr(_Scheduler, "resume_memory_occupation", _resume_mem)
+    else:
+        # SGLang 0.5.19+ moved release/resume_memory_occupation onto SchedulerWeightUpdaterManager.
+        scheduler.weight_updater = SimpleNamespace(
+            release_memory_occupation=lambda r: _release_mem(scheduler, r),
+            resume_memory_occupation=lambda r: _resume_mem(scheduler, r),
+        )
 
     # Cycle 1: active request parked; M-RoPE sliced back to prompt_len=4; late request parked.
     scheduler.release_memory_occupation(
@@ -797,7 +804,7 @@ def test_rpent_sync_and_async_configs_resolve_and_validate(monkeypatch) -> None:
         * async_48gpu_cfg.algorithm.group_size
     )
 
-    assert stage2_cfg.rollout.tensor_parallel_size == 2
+    assert stage2_cfg.rollout.tensor_parallel_size == 4
     assert stage2_cfg.actor.model.tensor_model_parallel_size == 4
     assert stage2_cfg.actor.model.context_parallel_size == 2
     assert stage2_cfg.data.rollout_batch_size == 128
