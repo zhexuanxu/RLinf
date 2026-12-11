@@ -34,6 +34,7 @@ rollout:
     speculative_eagle_topk: 1
     speculative_num_draft_tokens: 4
     mamba_radix_cache_strategy: extra_buffer
+    mamba_full_memory_ratio: 1.3
     env:
       SGLANG_ENABLE_SPEC_V2: "1"
       SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE: rlinf.hybrid_engines.sglang.multimodal.processors
