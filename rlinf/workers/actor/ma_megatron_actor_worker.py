@@ -22,7 +22,7 @@ from megatron.core import parallel_state
 from megatron.core.num_microbatches_calculator import get_num_microbatches
 from megatron.training.training import unwrap_model
 from megatron.training.utils import average_losses_across_data_parallel_group
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 import rlinf.algorithms  # noqa: F401
 from rlinf.algorithms.loss_scales import (
@@ -59,8 +59,11 @@ from rlinf.utils.data_iter_utils import (
     get_iterator_k_split,
 )
 from rlinf.utils.distributed import (
+    DynamicDPBalancePlan,
+    balance_dynamic_actor_batch,
     compute_rollout_metrics_dynamic,
     masked_normalization,
+    unbalance_dynamic_row_tensors,
     vocab_parallel_entropy_and_log_probs,
     vocab_parallel_log_probs_from_logits,
 )
@@ -92,6 +95,7 @@ from rlinf.workers.actor.megatron_actor_worker import (
 from rlinf.workers.megatron_worker import DynamicMegatronBatchMixin
 from rlinf.workers.rollout.session_server.assembly import (
     assemble_group_payload,
+    fold_continuous_turns,
     verify_group_assembly,
 )
 from rlinf.workers.rollout.session_server.payload import payload_channel_for
@@ -101,6 +105,10 @@ _RESPONSE_LOGPROB_CHUNK_SIZE = 256
 
 class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
     """The class for running the actor training using Megatron."""
+
+    # MAMegatronActor balances rows by FLOP cost directly before each GPU pass,
+    # avoiding a redundant cross-DP multimodal group serialization in get_step_batch.
+    _balance_groups_in_get_step_batch: bool = False
 
     def __init__(
         self, cfg: DictConfig, placement: ModelParallelComponentPlacement, role="actor"
@@ -172,14 +180,24 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         # cannot overtake it, and a group is delivered once, so no other get
         # waits on this key.
         channel.remove_key(key=delivery.payload_ref.key, async_op=True)
-        result = assemble_group_payload(
-            payload, not self.cfg.algorithm.recompute_logprobs
+        rollout_cfg = self.cfg.get("rollout", None)
+        want_rollout_logprobs = (
+            bool(rollout_cfg.get("return_logprobs", not self.cfg.algorithm.recompute_logprobs))
+            if rollout_cfg is not None
+            else (not self.cfg.algorithm.recompute_logprobs)
         )
+        result = assemble_group_payload(payload, want_rollout_logprobs)
         result.group_id = delivery.group_id
         result.task_name = delivery.task_name
         verify = next(part.verify for part in payload.parts if part.last)
         if verify is not None:
             verify_group_assembly(result, verify, self.cfg)
+        elif OmegaConf.select(
+            self.cfg, "session_server.fold_continuous_turns", default=False
+        ):
+            result = fold_continuous_turns(
+                result, max_seq_length=int(self.cfg.runner.seq_length)
+            )
         return result
 
     def _restore_source_normalization(
@@ -598,6 +616,18 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                         * self.num_microbatches
                     )
                     loss *= loss_scale.item()
+                elif (
+                    self.enable_dynamic_batch_size
+                    and getattr(self, "_active_minibatch_rows", 0) > 0
+                ):
+                    # Preserve exact per-row/trajectory Spec v2.0 weight under variable-size
+                    # dynamic microbatches: cancels 1/B_mb inside row-mean and 1/num_microbatches
+                    # inside Megatron so every logical trajectory keeps weight 1 / G_k.
+                    loss = loss * (
+                        float(mask.shape[0])
+                        * float(self.num_microbatches)
+                        / float(self._active_minibatch_rows)
+                    )
 
                 metrics_data["actor/final_loss"] = loss.detach()
                 already_reduced = set(weighted_keys) | set(weight_keys_ordered)
@@ -646,6 +676,32 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             self.global_valid_token = global_valid_token
             return batch
 
+    def prepare_step_batch(
+        self,
+        input_channel: Channel,
+        payload_channels: Optional[list[Channel]] = None,
+    ) -> None:
+        """Fetch and assemble the step batch on CPU so it can overlap with rollout offload.
+
+        Performs only channel I/O, multimodal payload assembly, and CPU Gloo
+        broadcasts — zero GPU memory allocation. In-place logprob recomputation
+        and advantage computation run later in :meth:`run_training` once the
+        rollout engine has released GPU memory.
+        """
+        import time as _time
+
+        _t0 = _time.perf_counter()
+        self._payload_channels = payload_channels
+        try:
+            batch, rollout_results = self.get_step_batch(input_channel)
+        finally:
+            self._payload_channels = None
+        self._prepared_step_batch = (
+            batch,
+            rollout_results,
+            _time.perf_counter() - _t0,
+        )
+
     def run_training(
         self,
         input_channel: Channel,
@@ -663,12 +719,26 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 payload refs instead of inline results; held for the
                 duration of this call, where _assemble_delivery reads them.
         """
-        self._payload_channels = payload_channels
+        import time as _time
 
-        batch, rollout_results = self.get_step_batch(input_channel)
+        _t_start = _time.perf_counter()
+        prepared = getattr(self, "_prepared_step_batch", None)
+        if prepared is not None:
+            self._prepared_step_batch = None
+            batch, rollout_results, _get_batch_s = prepared
+            _t_got_batch = _time.perf_counter()
+        else:
+            self._payload_channels = payload_channels
+            try:
+                batch, rollout_results = self.get_step_batch(input_channel)
+            finally:
+                self._payload_channels = None
+            _t_got_batch = _time.perf_counter()
+            _get_batch_s = _t_got_batch - _t_start
         from rlinf.utils.image_replay import cleanup_replay_dirs, collect_replay_dirs
 
         step_replay_dirs = collect_replay_dirs(batch.get("multi_modal_inputs"))
+        _t_recompute_start = _time.perf_counter()
         if (
             self.cfg.algorithm.get("recompute_logprobs", False)
             and "recomputed_logprobs" not in batch
@@ -692,9 +762,44 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 )
                 if key in batch
             }
+            dp_group_infer = (
+                parallel_state.get_data_parallel_group()
+                if torch.distributed.is_initialized()
+                else None
+            )
+            dp_size_infer = (
+                parallel_state.get_data_parallel_world_size()
+                if dp_group_infer is not None
+                else 1
+            )
+            recompute_plan = None
+            if (
+                getattr(self, "enable_dp_load_balance", False)
+                and dp_size_infer > 1
+                and dp_group_infer is not None
+            ):
+                infer_div = (
+                    1
+                    if self.enable_dynamic_batch_size
+                    else max(1, int(getattr(self, "logprob_forward_micro_batch_size", 1)))
+                )
+                infer_batch, recompute_plan = self._balance_batch_across_dp(
+                    infer_batch,
+                    dp_group_infer,
+                    equal_size=not self.enable_dynamic_batch_size,
+                    divisor=infer_div,
+                    pad_rows=not self.enable_dynamic_batch_size,
+                )
             with self.worker_timer():
-                batch["recomputed_logprobs"] = self.inference_step(infer_batch)
+                recomputed = self.inference_step(infer_batch)
+            if recompute_plan is not None:
+                recomputed = self._unbalance_row_outputs_across_dp(
+                    recomputed, recompute_plan, dp_group_infer
+                )
+            batch["recomputed_logprobs"] = recomputed
             clear_memory()
+        _t_recompute_end = _time.perf_counter()
+        _recompute_s = _t_recompute_end - _t_recompute_start
         fixed_ppo_targets = self.cfg.critic.get("use_critic_model", False)
         assert "recomputed_logprobs" in batch or "rollout_logprobs" in batch
         batch = self.compute_advantages_and_returns(batch)
@@ -752,8 +857,17 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
 
         # Must be called after batch is retrieved, which is when rollout has stopped
         # Otherwise, loading model might cause OOM
+        _t_pre_onload = _time.perf_counter()
         self._load_weight_and_optimizer()
         self._training_setup()
+        _t_post_onload = _time.perf_counter()
+
+        # Exact token & quadratic seqlen statistics for accurate MFU telemetry
+        _local_tok_sum = float(sum(len(s) for s in batch["input_ids"]))
+        _local_quad_sum = float(sum(len(s) * len(s) for s in batch["input_ids"]))
+        _local_resp_tok_sum = float(
+            sum(int(m.sum().item()) for m in batch["response_mask"])
+        )
 
         group_size = int(self.cfg.algorithm.get("group_size", 1))
         dp_rank = parallel_state.get_data_parallel_rank()
@@ -790,6 +904,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 group=dp_group,
             )
             use_group_split = bool(agree.item())
+        batch["_is_real_row"] = torch.ones(len(batch["input_ids"]), dtype=torch.int64)
         if use_group_split:
             from rlinf.data.schema.actor_batch import partition_group_minibatches
 
@@ -843,6 +958,38 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         with self.worker_timer("run_training"):
             training_metrics_list = []
             for idx, global_batch in enumerate(global_batches):
+                dp_balance_metrics: dict[str, float] = {}
+                pre_balance_rows = len(global_batch["input_ids"])
+                if (
+                    getattr(self, "enable_dp_load_balance", False)
+                    and dp_world_size > 1
+                    and dp_group is not None
+                    and torch.distributed.is_initialized()
+                ):
+                    with self.worker_timer("row_dp_balance"):
+                        global_batch, balance_plan = self._balance_batch_across_dp(
+                            global_batch,
+                            dp_group,
+                            equal_size=True,
+                            divisor=self.cfg.actor.micro_batch_size,
+                            pad_rows=True,
+                        )
+                    post_balance_rows = len(global_batch["input_ids"])
+                    if (
+                        not self.cfg.algorithm.get("use_valid_token_scale", False)
+                        and "loss_scales" in global_batch
+                        and pre_balance_rows > 0
+                        and post_balance_rows != pre_balance_rows
+                    ):
+                        row_ratio = float(post_balance_rows) / float(pre_balance_rows)
+                        global_batch["loss_scales"] = [
+                            row * row_ratio for row in global_batch["loss_scales"]
+                        ]
+                    role = getattr(self, "role", "actor")
+                    dp_balance_metrics = {
+                        f"{role}/dp_balance/{k}": v
+                        for k, v in balance_plan.metrics.items()
+                    }
                 if self.cfg.algorithm.use_valid_token_scale:
                     self._setup_valid_token_scale(global_batch)
                 assert len(global_batch["input_ids"]) > 0, (
@@ -861,11 +1008,70 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                     num_microbatches * self.cfg.actor.micro_batch_size
                     == global_batch_size_per_dp
                 )
-                training_metrics = self.training_step(global_batch)
+                self._active_minibatch_rows = global_batch_size_per_dp
+                try:
+                    training_metrics = self.training_step(global_batch)
+                finally:
+                    self._active_minibatch_rows = 0
+                if dp_balance_metrics:
+                    training_metrics.update(dp_balance_metrics)
                 training_metrics_list.append(training_metrics)
 
         # Gather weights if overlap_param_gather before the next weight sync
+        _t_pre_gather = _time.perf_counter()
         self._gather_weights_among_dp()
+        _t_post_gather = _time.perf_counter()
+
+        # Record DP-synchronized max phase timings + exact global token sums so
+        # all DP ranks agree and M4 MFU/TPM metrics are exact.
+        if training_metrics_list:
+            role = getattr(self, "role", "actor")
+            _phase_device = (
+                "cpu"
+                if dp_group is None
+                or not torch.distributed.is_initialized()
+                or torch.distributed.get_backend(dp_group) == "gloo"
+                else self.torch_platform.current_device()
+            )
+            _phase_max = torch.tensor(
+                [
+                    _get_batch_s,
+                    _recompute_s,
+                    _t_pre_onload - _t_recompute_end,
+                    _t_post_onload - _t_pre_onload,
+                    _t_post_gather - _t_pre_gather,
+                ],
+                dtype=torch.float64,
+                device=_phase_device,
+            )
+            _tok_sums = torch.tensor(
+                [_local_tok_sum, _local_quad_sum, _local_resp_tok_sum],
+                dtype=torch.float64,
+                device=_phase_device,
+            )
+            if (
+                dp_group is not None
+                and torch.distributed.is_initialized()
+                and dp_world_size > 1
+            ):
+                torch.distributed.all_reduce(
+                    _phase_max, op=torch.distributed.ReduceOp.MAX, group=dp_group
+                )
+                torch.distributed.all_reduce(
+                    _tok_sums, op=torch.distributed.ReduceOp.SUM, group=dp_group
+                )
+            training_metrics_list[-1].update(
+                {
+                    f"{role}/phase/get_batch_s": _phase_max[0].item(),
+                    f"{role}/phase/recompute_s": _phase_max[1].item(),
+                    f"{role}/phase/prep_adv_s": _phase_max[2].item(),
+                    f"{role}/phase/onload_s": _phase_max[3].item(),
+                    f"{role}/phase/gather_weights_s": _phase_max[4].item(),
+                    f"{role}/train_total_tokens": _tok_sums[0].item(),
+                    f"{role}/train_quad_seqlen_sum": _tok_sums[1].item(),
+                    f"{role}/train_resp_tokens": _tok_sums[2].item(),
+                }
+            )
 
         if (self.cfg.actor.get("multimodal") or {}).get("cleanup_after_step", True):
             # Ensure every TP/CP/PP/DP rank has finished reading replay files.
@@ -880,6 +1086,71 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             clear_memory()
 
         return rollout_metrics, training_metrics_list
+
+    @staticmethod
+    def _need_mp_broadcast() -> bool:
+        return (
+            parallel_state.get_tensor_model_parallel_world_size() > 1
+            or parallel_state.get_pipeline_model_parallel_world_size() > 1
+            or parallel_state.get_context_parallel_world_size() > 1
+        )
+
+    def _broadcast_from_data_io(self, payload):
+        """Broadcast an object from each DP's data-I/O rank to its MP/CP peers."""
+        payload = self.broadcast(
+            payload,
+            groups=[(self._group_name, parallel_state._MODEL_PARALLEL_GLOBAL_RANKS)],
+        )
+        payload = self.broadcast(
+            payload,
+            groups=[(self._group_name, parallel_state._CONTEXT_PARALLEL_GLOBAL_RANKS)],
+        )
+        return payload
+
+    def _balance_batch_across_dp(
+        self,
+        batch: DynamicActorBatch,
+        dp_group: torch.distributed.ProcessGroup,
+        *,
+        equal_size: bool,
+        divisor: int,
+        pad_rows: bool,
+    ) -> tuple[DynamicActorBatch, DynamicDPBalancePlan]:
+        """Rebalance real sequence rows across DP ranks by FLOP cost."""
+        need_mp_bcast = self._need_mp_broadcast()
+        if not need_mp_bcast or self.is_data_io_rank:
+            result = balance_dynamic_actor_batch(
+                batch,
+                dp_group,
+                balance_by_flops=True,
+                flop_hidden_coeff=self._flop_hidden_coeff(),
+                equal_size=equal_size,
+                divisor=divisor,
+                min_row_len=self._dummy_row_len(),
+                pad_rows=pad_rows,
+                return_plan=True,
+            )
+        else:
+            result = None
+        if need_mp_bcast:
+            result = self._broadcast_from_data_io(result)
+        return result
+
+    def _unbalance_row_outputs_across_dp(
+        self,
+        rows: list[torch.Tensor],
+        plan: DynamicDPBalancePlan,
+        dp_group: torch.distributed.ProcessGroup,
+    ) -> list[torch.Tensor]:
+        """Restore balanced forward-only per-row outputs back to their owner DP ranks."""
+        need_mp_bcast = self._need_mp_broadcast()
+        if not need_mp_bcast or self.is_data_io_rank:
+            restored = unbalance_dynamic_row_tensors(rows, plan, dp_group)
+        else:
+            restored = None
+        if need_mp_bcast:
+            restored = self._broadcast_from_data_io(restored)
+        return restored
 
     def _compute_rollout_metrics(self, batch, rollout_metrics_compute_data_group):
         if rollout_metrics_compute_data_group is None:
