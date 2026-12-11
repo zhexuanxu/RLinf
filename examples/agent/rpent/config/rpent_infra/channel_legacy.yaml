@@ -1,0 +1,4 @@
+# @package _global_
+# Legacy Channel path fallback (no overrides on top of train_qwen3.8_27b_rpent_async_base.yaml).
+# Select via CLI override: rpent_infra=channel_legacy
+{}

@@ -16,6 +16,7 @@ import asyncio
 import contextvars
 import copy
 import json
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -1002,7 +1003,10 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                         rewritten_turns=close_fields.get("rewritten_turns"),
                     )
                     await self.session_server_client.reward(
-                        group_id, binding.session_id, reward
+                        group_id,
+                        binding.session_id,
+                        reward,
+                        task_reward=self._trajectory_task_reward(output),
                     )
                     closed_early = True
             return binding, output, close_fields, reward, closed_early
@@ -1100,7 +1104,7 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                 last_index = group_size - 1
                 for index, (
                     binding,
-                    _,
+                    output,
                     close_fields,
                     reward,
                     closed_early,
@@ -1119,7 +1123,10 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                         rewritten_turns=close_fields.get("rewritten_turns"),
                     )
                     await self.session_server_client.reward(
-                        group_id, binding.session_id, reward
+                        group_id,
+                        binding.session_id,
+                        reward,
+                        task_reward=self._trajectory_task_reward(output),
                     )
             except SessionDiscardedError as exc:
                 # The group was voided server-side (a payload write failed
@@ -1291,6 +1298,18 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             )
             kept_lens[srv_idx] = kept
         return kept_lens
+
+    def _trajectory_task_reward(
+        self, output: Optional[MultiAgentLoopOutput]
+    ) -> Optional[float]:
+        """Return unpenalized per-trajectory task reward if present on ``output``."""
+        if output is None or not output.extra_fields:
+            return None
+        raw = output.extra_fields.get("task_reward", None)
+        if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return None
+        val = float(raw)
+        return val if math.isfinite(val) else None
 
     def _trajectory_reward(self, output: MultiAgentLoopOutput) -> float:
         """The trajectory-level score, asserted uniform across its turns.

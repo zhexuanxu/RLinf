@@ -249,12 +249,22 @@ class SessionServerClient:
             retry_connect_errors=True,
         )
 
-    async def reward(self, group_id: int, session_id: str, reward: float) -> bool:
+    async def reward(
+        self,
+        group_id: int,
+        session_id: str,
+        reward: float,
+        *,
+        task_reward: Optional[float] = None,
+    ) -> bool:
         """Report the trajectory's score; returns whether the group is complete."""
+        body: dict[str, Any] = {"reward": reward}
+        if task_reward is not None:
+            body["task_reward"] = float(task_reward)
         resp = await self._checked_post(
             group_id,
             f"/sessions/{session_id}/reward",
-            {"reward": reward},
+            body,
             retry_connect_errors=True,
         )
         return bool(resp.get("group_complete", False))

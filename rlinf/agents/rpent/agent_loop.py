@@ -1853,8 +1853,8 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         return metrics
 
     def get_rollout_metrics(self, rollout_result: DynamicRolloutResult):
-        return self._compute_rpent_metrics(
-            rollout_result.extra_fields_traj, rollout_result.num_sequence
+        return RPentAgentLoopWorker._compute_rpent_metrics(
+            self, rollout_result.extra_fields_traj, rollout_result.num_sequence
         )
 
     def get_session_group_metrics(
@@ -1876,7 +1876,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             list(errs or ()) for errs in traj["infra_retry_errors"]
         ]
         num_rows = sum(len(res.single_turn_outputs) for res in task_results)
-        return self._compute_rpent_metrics(traj, num_rows)
+        return RPentAgentLoopWorker._compute_rpent_metrics(self, traj, num_rows)
 
     def post_process_metric(
         self, agent_metrics_list: list[dict], *, gather_workers: bool = True

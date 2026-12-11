@@ -94,10 +94,8 @@ from rlinf.workers.actor.megatron_actor_worker import (
 )
 from rlinf.workers.megatron_worker import DynamicMegatronBatchMixin
 from rlinf.workers.rollout.session_server.assembly import (
-    assemble_group_payload,
-    verify_group_assembly,
+    assemble_delivery,
 )
-from rlinf.workers.rollout.session_server.payload import payload_channel_for
 
 _RESPONSE_LOGPROB_CHUNK_SIZE = 256
 
@@ -152,46 +150,8 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         return result
 
     def _assemble_delivery(self, delivery: GroupDelivery) -> DynamicRolloutResult:
-        """Fetch and assemble the data of one delivered group.
-
-        Args:
-            delivery: The GroupDelivery the rollout buffer put on the
-                channel. The group's data is in the payload channel named
-                by its payload ref.
-
-        Returns:
-            The assembled result, with the group id and task name of the
-            delivery. With ``session_server.verify_assembly`` on, it is
-            checked against the reference data in the last payload part.
-        """
-        assert self._payload_channels is not None, (
-            "a group arrived as a GroupDelivery but this actor has no "
-            "payload channels: run_training must receive them when the "
-            "session server is enabled."
-        )
-        channel = payload_channel_for(
-            delivery.payload_ref.locator, self._payload_channels
-        )
-        payload = channel.get(key=delivery.payload_ref.key)
-        # A keyed get leaves an empty queue under the key; without this
-        # removal the payload channel keeps one empty queue per trained
-        # group. The get above has already returned the data, so the removal
-        # cannot overtake it, and a group is delivered once, so no other get
-        # waits on this key.
-        channel.remove_key(key=delivery.payload_ref.key, async_op=True)
-        rollout_cfg = self.cfg.get("rollout", None)
-        want_rollout_logprobs = (
-            bool(rollout_cfg.get("return_logprobs", not self.cfg.algorithm.recompute_logprobs))
-            if rollout_cfg is not None
-            else (not self.cfg.algorithm.recompute_logprobs)
-        )
-        result = assemble_group_payload(payload, want_rollout_logprobs)
-        result.group_id = delivery.group_id
-        result.task_name = delivery.task_name
-        verify = next(part.verify for part in payload.parts if part.last)
-        if verify is not None:
-            verify_group_assembly(result, verify, self.cfg)
-        return result
+        """Fetch, assemble, and verify/fold one delivered group via assembly.py."""
+        return assemble_delivery(delivery, self._payload_channels, self.cfg)
 
     def _restore_source_normalization(
         self, batch: DynamicActorBatch, scale_context: dict
@@ -610,7 +570,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                     )
                     loss *= loss_scale.item()
                 elif (
-                    self.enable_dynamic_batch_size
+                    getattr(self, "enable_dynamic_batch_size", False)
                     and getattr(self, "_active_minibatch_rows", 0) > 0
                 ):
                     # Preserve exact per-row/trajectory Spec v2.0 weight under variable-size
@@ -779,13 +739,15 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 infer_batch, recompute_plan = self._balance_batch_across_dp(
                     infer_batch,
                     dp_group_infer,
-                    equal_size=not self.enable_dynamic_batch_size,
+                    equal_size=True,
                     divisor=infer_div,
-                    pad_rows=not self.enable_dynamic_batch_size,
+                    pad_rows=True,
                 )
             with self.worker_timer():
                 recomputed = self.inference_step(infer_batch)
             if recompute_plan is not None:
+                dp_rank_infer = torch.distributed.get_rank(dp_group_infer)
+                recomputed = recomputed[: len(recompute_plan.partitions[dp_rank_infer])]
                 recomputed = self._unbalance_row_outputs_across_dp(
                     recomputed, recompute_plan, dp_group_infer
                 )

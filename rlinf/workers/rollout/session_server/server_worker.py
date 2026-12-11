@@ -155,6 +155,7 @@ class _GroupState:
     closed: set[int] = field(default_factory=set)
     rewarded: set[int] = field(default_factory=set)
     rewards: list[Optional[float]] = field(default_factory=list)
+    task_rewards: list[Optional[float]] = field(default_factory=list)
     discard_reason: Optional[str] = None
     discarded_at: Optional[float] = None
     earliest_version: Optional[int] = None
@@ -678,6 +679,7 @@ class SessionServerWorker(Worker):
                 group_size=group_size,
                 payload_shard=self._take_payload_shard(),
                 rewards=[None] * group_size,
+                task_rewards=[None] * group_size,
             )
             self._groups[group_id] = group
         elif group.discard_reason is not None:
@@ -1639,6 +1641,15 @@ class SessionServerWorker(Worker):
         reward = body.get("reward")
         if isinstance(reward, bool) or not isinstance(reward, (int, float)):
             return self._error(400, "reward must be a number")
+        raw_task_reward = body.get("task_reward", None)
+        if raw_task_reward is not None:
+            if (
+                isinstance(raw_task_reward, bool)
+                or not isinstance(raw_task_reward, (int, float))
+                or not math.isfinite(float(raw_task_reward))
+            ):
+                return self._error(400, "task_reward must be a finite number")
+            group.task_rewards[session.traj_index] = float(raw_task_reward)
         group.rewarded.add(session.traj_index)
         group.rewards[session.traj_index] = float(reward)
         group_complete = await self._maybe_finalize(group)
@@ -1784,10 +1795,17 @@ class SessionServerWorker(Worker):
             # and removed any container the part produced.
             return False
         payload_channel = self._payload_writer.channel_for(group.payload_shard)
+        task_rewards = (
+            [float(r) for r in group.task_rewards]
+            if len(group.task_rewards) == group.group_size
+            and all(r is not None for r in group.task_rewards)
+            else None
+        )
         metadata = GroupMetadata(
             group_id=group_id,
             task_name=group.task_name,
             rewards=list(group.rewards),
+            task_rewards=task_rewards,
             earliest_version=group.earliest_version,
             completion_version=group.completion_version,
             num_gen_tokens=group.num_gen_tokens,
@@ -1841,6 +1859,7 @@ class SessionServerWorker(Worker):
         group.closed.clear()
         group.rewarded.clear()
         group.rewards = []
+        group.task_rewards = []
         voided_replay_dirs: set[str] = set()
         for session in group.sessions.values():
             voided_replay_dirs.update(session.replay_dirs)

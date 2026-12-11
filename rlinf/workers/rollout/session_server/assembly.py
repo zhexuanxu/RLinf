@@ -40,6 +40,7 @@ from rlinf.workers.rollout.session_server.payload import (
 )
 
 __all__ = [
+    "assemble_delivery",
     "assemble_group_payload",
     "fold_continuous_turns",
     "receive_rollout_result",
@@ -484,6 +485,50 @@ def fold_continuous_turns(
     )
 
 
+def assemble_delivery(
+    delivery: GroupDelivery,
+    payload_channels: Optional[list[Channel]],
+    cfg: DictConfig,
+) -> DynamicRolloutResult:
+    """Fetch, assemble, and optionally verify/fold one delivered group.
+
+    Reads the group's payload from its payload channel, removes that keyed
+    queue, assembles it with ``rollout.return_logprobs`` (falling back to
+    ``not algorithm.recompute_logprobs``), and either verifies against the
+    agent-side reference or folds continuous turns up to
+    ``agentloop.max_scored_tokens`` (falling back to ``runner.seq_length``).
+    """
+    assert payload_channels is not None, (
+        "a group arrived as a GroupDelivery but no payload channels were "
+        "passed to run_training: run_training must receive them when the "
+        "session server is enabled."
+    )
+    payload_channel = payload_channel_for(delivery.payload_ref.locator, payload_channels)
+    payload = payload_channel.get(key=delivery.payload_ref.key)
+    # Remove the now-empty keyed queue; the synchronous get above has already
+    # consumed the single delivery for this group.
+    payload_channel.remove_key(key=delivery.payload_ref.key, async_op=True)
+    rollout_cfg = cfg.get("rollout", None)
+    want_rollout_logprobs = (
+        bool(rollout_cfg.get("return_logprobs", not cfg.algorithm.recompute_logprobs))
+        if rollout_cfg is not None
+        else (not cfg.algorithm.recompute_logprobs)
+    )
+    assembled = assemble_group_payload(payload, want_rollout_logprobs)
+    assembled.group_id = delivery.group_id
+    assembled.task_name = delivery.task_name
+    verify = next(part.verify for part in payload.parts if part.last)
+    if verify is not None:
+        verify_group_assembly(assembled, verify, cfg)
+    elif OmegaConf.select(cfg, "session_server.fold_continuous_turns", default=False):
+        max_fold_len = int(
+            OmegaConf.select(cfg, "agentloop.max_scored_tokens", default=None)
+            or cfg.runner.seq_length
+        )
+        assembled = fold_continuous_turns(assembled, max_seq_length=max_fold_len)
+    return assembled
+
+
 def receive_rollout_result(
     channel: Channel,
     payload_channels: Optional[list[Channel]],
@@ -500,24 +545,4 @@ def receive_rollout_result(
     result = channel.get()
     if not isinstance(result, GroupDelivery):
         return result
-    assert payload_channels is not None, (
-        "a group arrived as a GroupDelivery but no payload channels were "
-        "passed to run_training: run_training must receive them when the "
-        "session server is enabled."
-    )
-    payload_channel = payload_channel_for(result.payload_ref.locator, payload_channels)
-    payload = payload_channel.get(key=result.payload_ref.key)
-    # Remove the now-empty keyed queue; the synchronous get above has already
-    # consumed the single delivery for this group.
-    payload_channel.remove_key(key=result.payload_ref.key, async_op=True)
-    assembled = assemble_group_payload(payload, not cfg.algorithm.recompute_logprobs)
-    assembled.group_id = result.group_id
-    assembled.task_name = result.task_name
-    verify = next(part.verify for part in payload.parts if part.last)
-    if verify is not None:
-        verify_group_assembly(assembled, verify, cfg)
-    elif OmegaConf.select(cfg, "session_server.fold_continuous_turns", default=False):
-        assembled = fold_continuous_turns(
-            assembled, max_seq_length=int(cfg.runner.seq_length)
-        )
-    return assembled
+    return assemble_delivery(result, payload_channels, cfg)

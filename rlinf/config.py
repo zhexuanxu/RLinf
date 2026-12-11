@@ -2730,6 +2730,18 @@ def _validate_async_agent_cfg(
             f"rollout_buffer.max_dropped_groups_per_step must be >= 1, "
             f"found {cfg.rollout_buffer.max_dropped_groups_per_step}."
         )
+    raw_ready_factor = cfg.rollout_buffer.get("max_ready_buffer_factor", None)
+    if raw_ready_factor is not None:
+        if (
+            isinstance(raw_ready_factor, bool)
+            or not isinstance(raw_ready_factor, (int, float))
+            or not math.isfinite(float(raw_ready_factor))
+            or float(raw_ready_factor) < 1.0
+        ):
+            raise ValueError(
+                "rollout_buffer.max_ready_buffer_factor must be a finite number >= 1.0, "
+                f"found {raw_ready_factor!r}."
+            )
     if (
         max_actor_accept_staleness is not None
         and rollout_batch_size is not None

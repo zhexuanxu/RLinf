@@ -137,9 +137,9 @@ agentloop:
   max_infra_retry_rate: 1.0
   env_vars:
     PYTHONPATH: ${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/RPent:/opt/venv/reason/Megatron-LM
-    PATH: /opt/venv/reason/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-    CUDA_HOME: /usr/local/cuda
-    LD_LIBRARY_PATH: ${oc.env:RPENT_LD_LIBRARY_PATH,/usr/local/cuda/compat:/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64}
+    PATH: ${oc.env:RPENT_PATH,/opt/venv/reason/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
+    CUDA_HOME: ${oc.env:CUDA_HOME,/usr/local/cuda}
+    LD_LIBRARY_PATH: ${oc.env:RPENT_LD_LIBRARY_PATH,${oc.env:LD_LIBRARY_PATH,/usr/local/cuda/compat:/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64}}
     RLINF_TIMEOUT: "${oc.env:RLINF_TIMEOUT,28800}"
 
 tools:
@@ -195,9 +195,9 @@ rollout:
   print_outputs: false
   env_vars:
     PYTHONPATH: ${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/RPent:/opt/venv/reason/Megatron-LM
-    PATH: /opt/venv/reason/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-    CUDA_HOME: /usr/local/cuda
-    LD_LIBRARY_PATH: ${oc.env:RPENT_LD_LIBRARY_PATH,/usr/local/cuda/compat:/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64}
+    PATH: ${oc.env:RPENT_PATH,/opt/venv/reason/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
+    CUDA_HOME: ${oc.env:CUDA_HOME,/usr/local/cuda}
+    LD_LIBRARY_PATH: ${oc.env:RPENT_LD_LIBRARY_PATH,${oc.env:LD_LIBRARY_PATH,/usr/local/cuda/compat:/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64}}
     RLINF_TIMEOUT: "${oc.env:RLINF_TIMEOUT,28800}"
     SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE: rlinf.hybrid_engines.sglang.multimodal
     SGLANG_MM_BUFFER_SIZE_MB: "0"
@@ -312,9 +312,9 @@ actor:
     cleanup_after_step: true
   env_vars:
     PYTHONPATH: ${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/RPent:/opt/venv/reason/Megatron-LM
-    PATH: /opt/venv/reason/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-    CUDA_HOME: /usr/local/cuda
-    LD_LIBRARY_PATH: ${oc.env:RPENT_LD_LIBRARY_PATH,/usr/local/cuda/compat:/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64}
+    PATH: ${oc.env:RPENT_PATH,/opt/venv/reason/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
+    CUDA_HOME: ${oc.env:CUDA_HOME,/usr/local/cuda}
+    LD_LIBRARY_PATH: ${oc.env:RPENT_LD_LIBRARY_PATH,${oc.env:LD_LIBRARY_PATH,/usr/local/cuda/compat:/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64}}
     RLINF_TIMEOUT: "${oc.env:RLINF_TIMEOUT,28800}"
     PYTORCH_ALLOC_CONF: expandable_segments:False
     PYTORCH_CUDA_ALLOC_CONF: expandable_segments:False

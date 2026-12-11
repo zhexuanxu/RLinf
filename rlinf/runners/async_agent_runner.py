@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import json
 import logging
 import os
 import time
@@ -712,15 +713,17 @@ class AsyncAgentRunner(AgentRunner):
                 train_s = float(time_metrics.get("training", 0.0) or 0.0)
                 rollout_gpus = max(int(self.component_placement.rollout_world_size), 1)
                 actor_gpus = max(int(self.component_placement.actor_world_size), 1)
-                last_train = actor_training_metrics[-1] if actor_training_metrics else {}
-                total_train_toks = float(
-                    last_train.get("actor/train_total_tokens", 0.0) or 0.0
+                total_train_toks = sum(
+                    float(m.get("actor/train_total_tokens", 0.0) or 0.0)
+                    for m in (actor_training_metrics or ())
                 )
-                quad_seqlen_sum = float(
-                    last_train.get("actor/train_quad_seqlen_sum", 0.0) or 0.0
+                quad_seqlen_sum = sum(
+                    float(m.get("actor/train_quad_seqlen_sum", 0.0) or 0.0)
+                    for m in (actor_training_metrics or ())
                 )
-                resp_toks = float(
-                    last_train.get("actor/train_resp_tokens", 0.0) or 0.0
+                resp_toks = sum(
+                    float(m.get("actor/train_resp_tokens", 0.0) or 0.0)
+                    for m in (actor_training_metrics or ())
                 )
                 if step_s > 0:
                     m4_metrics["m4/ettr"] = min(1.0, (wait_s + train_s) / step_s)
@@ -793,20 +796,11 @@ class AsyncAgentRunner(AgentRunner):
                         m4_metrics["m4/rollout_tpm_per_chip_step"] = (
                             est_rollout_new_toks / rollout_gpus / (step_s / 60.0)
                         )
-                    model_cfg = self.cfg.actor.get("model", None)
-                    if model_cfg is not None:
-                        L = int(model_cfg.get("num_layers", 32) or 32)
-                        H = int(model_cfg.get("hidden_size", 2560) or 2560)
-                        I = int(model_cfg.get("ffn_hidden_size", 4 * H) or 4 * H)
-                        V = int(model_cfg.get("padded_vocab_size", 0) or 0)
-                        n_h = int(model_cfg.get("num_attention_heads", 16) or 16)
-                        n_kv = int(model_cfg.get("num_query_groups", n_h) or n_h)
-                        head_dim = int(
-                            model_cfg.get("head_dim", H // max(n_h, 1))
-                            or (H // max(n_h, 1))
+                    mfu_dims = self._resolve_mfu_model_dims()
+                    if mfu_dims is not None:
+                        L, H, I, V, n_h, n_kv, head_dim, is_qwen35, l_full_attn = (
+                            mfu_dims
                         )
-                        is_qwen35 = str(model_cfg.get("model_type", "")) == "qwen3_5"
-                        l_full_attn = (L // 4) if is_qwen35 else L
                         proj_params_per_layer = (
                             2 * H * (n_h * head_dim) + 2 * H * (n_kv * head_dim)
                             if not is_qwen35
@@ -818,7 +812,10 @@ class AsyncAgentRunner(AgentRunner):
                             12.0 * l_full_attn * (n_h * head_dim) * quad_seqlen_sum
                         )
                         flops_lm_head = (
-                            6.0 * H * V * (resp_toks if resp_toks > 0 else total_train_toks)
+                            6.0
+                            * H
+                            * V
+                            * (resp_toks if resp_toks > 0 else total_train_toks)
                         )
                         total_train_flops = flops_dense + flops_attn + flops_lm_head
                         peak_flops_per_s = actor_gpus * 989e12
@@ -891,6 +888,80 @@ class AsyncAgentRunner(AgentRunner):
             except Exception as e:
                 logging.error(f"Closing the progress bar failed: {e}")
             self.metric_logger.finish()
+
+    def _resolve_mfu_model_dims(
+        self,
+    ) -> Optional[tuple[int, int, int, int, int, int, int, bool, int]]:
+        """Resolve and cache model dimensions for M4 MFU telemetry.
+
+        Prefers explicit fields on ``actor.model``, falling back to the
+        HuggingFace ``config.json`` (supporting multimodal ``text_config``) at
+        ``rollout.model.model_path`` so ``mbridge=True`` runs do not silently
+        fall back to 4B defaults.
+        """
+        cached = getattr(self, "_cached_mfu_model_dims", False)
+        if cached is not False:
+            return cached
+        model_cfg = self.cfg.actor.get("model", None)
+        hf_text: dict = {}
+        rollout_cfg = self.cfg.get("rollout", None)
+        rollout_model = (
+            rollout_cfg.get("model", None) if rollout_cfg is not None else None
+        )
+        model_path = (
+            rollout_model.get("model_path", None) if rollout_model is not None else None
+        )
+        if model_path:
+            cfg_path = os.path.join(str(model_path), "config.json")
+            try:
+                if os.path.isfile(cfg_path):
+                    with open(cfg_path, encoding="utf-8") as fh:
+                        raw_hf = json.load(fh)
+                    if isinstance(raw_hf, dict):
+                        text_cfg = raw_hf.get("text_config")
+                        hf_text = (
+                            text_cfg if isinstance(text_cfg, dict) else raw_hf
+                        )
+            except Exception as exc:
+                logging.warning(
+                    f"Failed reading HF config.json at {cfg_path} for MFU dims: {exc}"
+                )
+        if model_cfg is None and not hf_text:
+            self._cached_mfu_model_dims = None
+            return None
+
+        def _pick(actor_key: str, hf_key: str, default: int) -> int:
+            val = model_cfg.get(actor_key, None) if model_cfg is not None else None
+            if val is not None and int(val) > 0:
+                return int(val)
+            hf_val = hf_text.get(hf_key, None)
+            if hf_val is not None and int(hf_val) > 0:
+                return int(hf_val)
+            return int(default)
+
+        L = _pick("num_layers", "num_hidden_layers", 32)
+        H = _pick("hidden_size", "hidden_size", 2560)
+        I = _pick("ffn_hidden_size", "intermediate_size", 4 * H)
+        V = _pick("padded_vocab_size", "vocab_size", 0)
+        n_h = _pick("num_attention_heads", "num_attention_heads", 16)
+        n_kv = _pick("num_query_groups", "num_key_value_heads", n_h)
+        head_dim = _pick("head_dim", "head_dim", H // max(n_h, 1))
+        actor_mt = (
+            str(model_cfg.get("model_type", "")) if model_cfg is not None else ""
+        )
+        hf_mt = str(hf_text.get("model_type", ""))
+        is_qwen35 = actor_mt == "qwen3_5" or hf_mt.startswith("qwen3_5")
+        layer_types = hf_text.get("layer_types")
+        if isinstance(layer_types, list) and len(layer_types) == L:
+            l_full_attn = sum(1 for lt in layer_types if lt == "full_attention")
+        elif is_qwen35:
+            interval = int(hf_text.get("full_attention_interval", 4) or 4)
+            l_full_attn = L // max(interval, 1)
+        else:
+            l_full_attn = L
+        dims = (L, H, I, V, n_h, n_kv, head_dim, is_qwen35, l_full_attn)
+        self._cached_mfu_model_dims = dims
+        return dims
 
     def _on_step_logged(
         self,

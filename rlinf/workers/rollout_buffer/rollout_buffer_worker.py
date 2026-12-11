@@ -14,6 +14,7 @@
 
 import asyncio
 import dataclasses
+import math
 import os
 import time
 from typing import Any, Optional
@@ -146,6 +147,25 @@ class RolloutBuffer:
             if raw_eq_limit is not None
             else max(64, 4 * self.rollout_batch_size)
         )
+        raw_ready_factor = cfg.rollout_buffer.get("max_ready_buffer_factor", 1.3)
+        if raw_ready_factor is None:
+            raw_ready_factor = 1.3
+        if isinstance(raw_ready_factor, bool) or not isinstance(
+            raw_ready_factor, (int, float)
+        ):
+            raise ValueError(
+                "rollout_buffer.max_ready_buffer_factor must be a finite number >= 1.0, "
+                f"got {raw_ready_factor!r}"
+            )
+        self.max_ready_buffer_factor: float = float(raw_ready_factor)
+        if (
+            not math.isfinite(self.max_ready_buffer_factor)
+            or self.max_ready_buffer_factor < 1.0
+        ):
+            raise ValueError(
+                "rollout_buffer.max_ready_buffer_factor must be >= 1.0, "
+                f"got {self.max_ready_buffer_factor!r}"
+            )
         # Per-task state, keyed by task name; a task's dict is created at
         # its first issued group (or pre-initialized for required quota tasks).
         self.tasks: dict[str, dict[str, Any]] = {}
@@ -721,11 +741,13 @@ class RolloutBuffer:
             if eq_drops >= self.max_equal_reward_drops_per_step:
                 continue
 
-            # Also respect per-task batch cap in surplus admission: if a task
-            # already has >= max_groups_per_task buffered, avoid filling the
-            # remaining global buffer with excess groups that cannot be released.
+            # Fast-pool stockpiling brake: stop admitting new work for a task once
+            # its completed ready buffer reaches ceil(max_groups_per_task * factor)
+            # so fast pools cannot hoard stale groups while slow pools finish.
             max_grp = self.max_groups_per_task.get(task_name)
-            if max_grp is not None and total_t >= max_grp + (cap or 0):
+            if max_grp is not None and buf >= math.ceil(
+                max_grp * self.max_ready_buffer_factor
+            ):
                 blocked_by_buffer = True
                 continue
 

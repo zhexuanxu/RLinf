@@ -137,8 +137,17 @@ rollout:
     max_concurrent_requests: -1
     log_level: warn
   env_vars:
+    PATH: ${oc.env:RPENT_PATH,/dev/shm/rpent_h100/envs/rlinf_sgl0522/bin:/dev/shm/rpent_h100/envs/cuda13_home/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
+    CUDA_HOME: ${oc.env:CUDA_HOME,/dev/shm/rpent_h100/envs/cuda13_home}
+    LD_LIBRARY_PATH: ${oc.env:RPENT_LD_LIBRARY_PATH,${oc.env:LD_LIBRARY_PATH,/usr/lib/x86_64-linux-gnu}}
     SGLANG_ENABLE_SPEC_V2: "1"
     SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE: rlinf.hybrid_engines.sglang.multimodal.processors
+
+agentloop:
+  env_vars:
+    PATH: ${oc.env:RPENT_PATH,/dev/shm/rpent_h100/envs/rlinf_sgl0522/bin:/dev/shm/rpent_h100/envs/cuda13_home/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
+    CUDA_HOME: ${oc.env:CUDA_HOME,/dev/shm/rpent_h100/envs/cuda13_home}
+    LD_LIBRARY_PATH: ${oc.env:RPENT_LD_LIBRARY_PATH,${oc.env:LD_LIBRARY_PATH,/usr/lib/x86_64-linux-gnu}}
 
 session_server:
   enable: true
@@ -159,6 +168,9 @@ session_server:
   engine_keep_alive_s: 120
   env_vars:
     PYTHONPATH: ${oc.env:RPENT_PYTHONPATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/envs/rl-overlay:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RPent:/opt/venv/reason/Megatron-LM}
+    PATH: ${oc.env:RPENT_PATH,/dev/shm/rpent_h100/envs/rlinf_sgl0522/bin:/dev/shm/rpent_h100/envs/cuda13_home/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
+    CUDA_HOME: ${oc.env:CUDA_HOME,/dev/shm/rpent_h100/envs/cuda13_home}
+    LD_LIBRARY_PATH: ${oc.env:RPENT_LD_LIBRARY_PATH,${oc.env:LD_LIBRARY_PATH,/usr/lib/x86_64-linux-gnu}}
     HF_HUB_OFFLINE: "1"
     TRANSFORMERS_OFFLINE: "1"
     NO_PROXY: ${oc.env:NO_PROXY,'127.0.0.1,localhost'}
@@ -169,12 +181,16 @@ actor:
   multimodal:
     prefetch_batches: 0
   model:
-    override_transformer_config:
-      bias_activation_fusion: true
-      masked_softmax_fusion: true
-      persist_layer_norm: true
-      bias_dropout_fusion: true
-      apply_rope_fusion: false
-    override_ddp_config:
-      overlap_grad_reduce: true
-      overlap_param_gather: true
+    persist_layer_norm: true
+    bias_activation_fusion: true
+    masked_softmax_fusion: true
+    bias_dropout_fusion: true
+    apply_rope_fusion: false
+    gradient_accumulation_fusion: false
+  optim:
+    overlap_grad_reduce: true
+    overlap_param_gather: true
+  env_vars:
+    PATH: ${oc.env:RPENT_PATH,/dev/shm/rpent_h100/envs/rlinf_sgl0522/bin:/dev/shm/rpent_h100/envs/cuda13_home/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
+    CUDA_HOME: ${oc.env:CUDA_HOME,/dev/shm/rpent_h100/envs/cuda13_home}
+    LD_LIBRARY_PATH: ${oc.env:RPENT_LD_LIBRARY_PATH,${oc.env:LD_LIBRARY_PATH,/usr/lib/x86_64-linux-gnu}}
