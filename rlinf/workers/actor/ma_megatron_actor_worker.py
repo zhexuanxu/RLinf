@@ -1174,6 +1174,9 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 "rollout_weight_versions"
             )
             calls = (rollout_result.extra_fields_turn or {}).get("generate_calls")
+            folded_cross_calls = (rollout_result.extra_fields_turn or {}).get(
+                "cross_version_calls"
+            )
             sampled_sums = [0] * num_trajectories if versions is not None else None
             for turn_index, traj_index in enumerate(rollout_result.idx_to_traj):
                 turn_tokens = rollout_result.response_lengths[turn_index]
@@ -1213,7 +1216,11 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 )
                 generated_tokens[traj_index] += turn_tokens
                 call_counts[traj_index] += calls[turn_index] if calls is not None else 1
-                cross_version_calls[traj_index] += int(version_start != version_end)
+                cross_version_calls[traj_index] += (
+                    folded_cross_calls[turn_index]
+                    if folded_cross_calls is not None
+                    else int(version_start != version_end)
+                )
                 turn_rewards[traj_index] += rollout_result.rewards[turn_index]
                 turn_counts[traj_index] += 1
                 token_weighted_version_start_sums[traj_index] += (

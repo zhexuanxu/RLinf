@@ -30,7 +30,7 @@ import torch
 IMAGE_SPANS_PARAM = "rlinf_image_spans"
 EXTERNAL_MM_PROCESSOR_PACKAGE = "rlinf.hybrid_engines.sglang.multimodal.processors"
 MIN_MULTIMODAL_SGLANG_VERSION = "0.5.12.post1"
-_DEFAULT_IMAGE_CACHE_MAX_ITEMS = 1024
+_DEFAULT_IMAGE_CACHE_MAX_ITEMS = 4096
 _IMAGE_CACHE_LOCK = threading.Lock()
 _SPAN_TAG_RE = re.compile(
     r"^data:[^;,]*;rlinf_span=(\d+)-(\d+);base64,(.+)$", re.DOTALL

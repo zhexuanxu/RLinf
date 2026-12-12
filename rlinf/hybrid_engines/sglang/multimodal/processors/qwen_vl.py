@@ -17,6 +17,7 @@
 import contextvars
 import copy
 import hashlib
+import os
 import threading
 from collections import OrderedDict
 from dataclasses import fields as dataclass_fields
@@ -30,7 +31,59 @@ from ..aligned import (
     validate_image_spans,
 )
 
-_DEFAULT_ALIGNED_ITEM_CACHE_MAX_ITEMS = 512
+# 64 concurrent episodes/server on TP=4 x up to ~40 images/episode = ~2,560 active images;
+# 3,072 prevents LRU thrashing (~16 GiB CPU RAM cap on 1.8 TiB nodes).
+_DEFAULT_ALIGNED_ITEM_CACHE_MAX_ITEMS = 3072
+
+
+def _resolve_aligned_cache_max_items() -> int:
+    raw = os.environ.get("RLINF_ALIGNED_MM_CACHE_MAX_ITEMS")
+    if raw is None or not raw.strip():
+        return _DEFAULT_ALIGNED_ITEM_CACHE_MAX_ITEMS
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return _DEFAULT_ALIGNED_ITEM_CACHE_MAX_ITEMS
+
+
+def _detach_shared_storage_feature(feat: object) -> object:
+    """Break oversized shared-storage views so pickling N items stays O(N), not O(N^2).
+
+    SGLang's ``get_new_expanded_mm_items`` / ``_slice_value`` slices a batched
+    ``pixel_values`` tensor via ``value[start:end]`` (or ``.contiguous()`` which is
+    a no-op on row-major slices). When pickled inline across ZMQ or Gloo
+    ``broadcast_pyobj``, PyTorch serializes the entire underlying ``UntypedStorage``
+    independently for every item, exploding 30 images from 162 MB to 4.87 GB.
+    """
+    if not isinstance(feat, torch.Tensor) or feat.is_cuda:
+        return feat
+    needed_bytes = feat.numel() * feat.element_size()
+    try:
+        storage_bytes = feat.untyped_storage().nbytes()
+    except Exception:
+        storage_bytes = needed_bytes
+    if not feat.is_contiguous() or storage_bytes > needed_bytes:
+        return feat.detach().contiguous().clone()
+    return feat
+
+
+def _cache_blocking_kwargs(kwargs: dict) -> dict:
+    """Return kwargs that change image preprocessing and must bypass per-image cache.
+
+    SGLang >= 0.5.19/0.5.22 ``TokenizerManager`` unconditionally forwards
+    ``audio_data=obj.audio_data`` (``None`` for image-only requests) and
+    ``max_req_input_len=self.max_req_input_len`` into ``process_mm_data_async``.
+    Those metadata args do not alter single-image pixel preprocessing and must
+    not disable ``_aligned_item_cache``.
+    """
+    blocking = {}
+    for key, val in kwargs.items():
+        if key == "max_req_input_len":
+            continue
+        if key == "audio_data" and not val:
+            continue
+        blocking[key] = val
+    return blocking
 
 _ALIGNED_CPU_PREPROCESS: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "rlinf_aligned_cpu_preprocess", default=False
@@ -171,7 +224,7 @@ else:
             self._aligned_preprocess_lock = threading.RLock()
             self._aligned_item_cache: OrderedDict[bytes, object] = OrderedDict()
             self._aligned_template_output = None
-            self._aligned_item_cache_max_items = _DEFAULT_ALIGNED_ITEM_CACHE_MAX_ITEMS
+            self._aligned_item_cache_max_items = _resolve_aligned_cache_max_items()
 
         def process_mm_data(
             self, input_text, images=None, videos=None, audios=None, **kwargs
@@ -261,7 +314,7 @@ else:
             max_items = self._aligned_item_cache_max_items
             can_cache_all = (
                 bool(image_data)
-                and not kwargs
+                and not _cache_blocking_kwargs(kwargs)
                 and max_items > 0
                 and all(isinstance(im, (bytes, str)) for im in image_data)
             )
@@ -374,6 +427,10 @@ else:
                         "share the same image size policy."
                     )
                 item_updates = {"offsets": [(start, end - 1)]}
+                feat = getattr(item, "feature", None)
+                detached_feat = _detach_shared_storage_feature(feat)
+                if detached_feat is not feat:
+                    item_updates["feature"] = detached_feat
                 specific = getattr(item, "model_specific_data", None)
                 if isinstance(specific, dict):
                     item_updates["model_specific_data"] = dict(specific)

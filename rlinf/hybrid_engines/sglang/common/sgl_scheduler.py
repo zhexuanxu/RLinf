@@ -1179,10 +1179,21 @@ def validate_weight_diff(model, weight_norm_dict):
 def run_scheduler_process(*args, **kwargs):
     from rlinf.utils.patcher import Patcher
 
+    from .mm_shm import supports_mm_shm_patch
+
     Patcher.clear()
     Patcher.add_patch(
         "sglang.srt.managers.scheduler.Scheduler",
         "rlinf.hybrid_engines.sglang.common.sgl_scheduler.Scheduler",
     )
+    if supports_mm_shm_patch():
+        Patcher.add_patch(
+            "sglang.srt.managers.mm_utils.wrap_shm_features",
+            "rlinf.hybrid_engines.sglang.common.mm_shm.wrap_shm_features",
+        )
+        Patcher.add_patch(
+            "sglang.srt.managers.mm_utils.unwrap_shm_features",
+            "rlinf.hybrid_engines.sglang.common.mm_shm.unwrap_shm_features",
+        )
     Patcher.apply()
     ORIG__run_scheduler_process(*args, **kwargs)

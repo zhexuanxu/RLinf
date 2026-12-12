@@ -379,14 +379,38 @@ def _mm_prefix_continuous(prev_image: Any, cur_image: Any, prev_len: int) -> boo
 
 
 def fold_continuous_turns(
-    result: DynamicRolloutResult, max_seq_length: Optional[int] = None
+    result: DynamicRolloutResult,
+    max_seq_length: Optional[int] = None,
+    *,
+    max_scored_tokens: Optional[int] = None,
 ) -> DynamicRolloutResult:
-    """Fold same-version turns when token prefix and image history match up to ``max_seq_length``."""
+    """Fold continuous turns when token prefix and image history match.
+
+    Matches the Channel path's ``fold_prefix_turn`` semantics:
+    - Continuous turns may span policy weight updates because per-token
+      ``rollout_weight_versions`` (and exact per-call ``cross_version_calls``)
+      are preserved on the folded sequence.
+    - ``max_seq_length`` bounds the folded total sequence length
+      (``len(result.input_ids[i])``, matching ``runner.seq_length``).
+    - ``max_scored_tokens`` bounds the cumulative number of scored (unmasked)
+      assistant response tokens per folded sequence (matching
+      ``agentloop.max_scored_tokens``).
+    """
     if max_seq_length is not None and max_seq_length <= 0:
         raise ValueError(f"max_seq_length must be positive, got {max_seq_length}")
-    has_versions = result.version_start is not None and result.version_end is not None
-    groups = []
-    for i, _length in enumerate(result.response_lengths):
+    if max_scored_tokens is not None and max_scored_tokens <= 0:
+        raise ValueError(
+            f"max_scored_tokens must be positive, got {max_scored_tokens}"
+        )
+    sub_trajs = (result.extra_fields_train or {}).get("idx_to_sub_traj")
+    groups: list[list[int]] = []
+    group_scored = 0
+    for i, resp_len in enumerate(result.response_lengths):
+        turn_scored = (
+            sum(1 for v in result.response_mask[i] if v)
+            if result.response_mask is not None
+            else resp_len
+        )
         image = result.multi_modal_inputs[i] if result.multi_modal_inputs else None
         prev_image = (
             result.multi_modal_inputs[i - 1]
@@ -395,24 +419,25 @@ def fold_continuous_turns(
         )
         prev = result.input_ids[i - 1] if i else []
         image_continuous = i > 0 and _mm_prefix_continuous(prev_image, image, len(prev))
-        same_version = not has_versions or (
-            result.version_start[i]
-            == result.version_end[i]
-            == result.version_start[i - 1]
-            == result.version_end[i - 1]
-        )
+        same_sub_traj = sub_trajs is None or (i > 0 and sub_trajs[i] == sub_trajs[i - 1])
         if (
             i
             and result.idx_to_traj[i] == result.idx_to_traj[i - 1]
-            and same_version
+            and same_sub_traj
             and image_continuous
             and len(prev) <= result.prompt_lengths[i]
             and result.input_ids[i][: len(prev)] == prev
             and (max_seq_length is None or len(result.input_ids[i]) <= max_seq_length)
+            and (
+                max_scored_tokens is None
+                or group_scored + turn_scored <= max_scored_tokens
+            )
         ):
             groups[-1].append(i)
+            group_scored += turn_scored
         else:
             groups.append([i])
+            group_scored = turn_scored
     if len(groups) == result.num_sequence:
         return result
 
@@ -447,6 +472,24 @@ def fold_continuous_turns(
     def last(rows):
         return [rows[group[-1]] for group in groups]
 
+    has_versions = result.version_start is not None and result.version_end is not None
+    extra_turn: dict[str, Any] = {
+        **(
+            {"rollout_weight_versions": versions}
+            if token_versions is not None
+            else {}
+        ),
+        "generate_calls": [len(g) for g in groups],
+    }
+    if has_versions:
+        extra_turn["cross_version_calls"] = [
+            sum(
+                int(result.version_start[idx] != result.version_end[idx])
+                for idx in group
+            )
+            for group in groups
+        ]
+
     return replace(
         result,
         num_sequence=len(groups),
@@ -464,21 +507,16 @@ def fold_continuous_turns(
         rewards=last(result.rewards) if result.rewards is not None else None,
         is_end=last(result.is_end),
         version_start=(
-            [result.version_start[g[0]] for g in groups]
+            [min(result.version_start[idx] for idx in g) for g in groups]
             if result.version_start is not None
             else None
         ),
         version_end=(
-            last(result.version_end) if result.version_end is not None else None
+            [max(result.version_end[idx] for idx in g) for g in groups]
+            if result.version_end is not None
+            else None
         ),
-        extra_fields_turn={
-            **(
-                {"rollout_weight_versions": versions}
-                if token_versions is not None
-                else {}
-            ),
-            "generate_calls": [len(g) for g in groups],
-        },
+        extra_fields_turn=extra_turn,
         extra_fields_train={
             key: last(rows) for key, rows in result.extra_fields_train.items()
         },
@@ -521,11 +559,13 @@ def assemble_delivery(
     if verify is not None:
         verify_group_assembly(assembled, verify, cfg)
     elif OmegaConf.select(cfg, "session_server.fold_continuous_turns", default=False):
-        max_fold_len = int(
-            OmegaConf.select(cfg, "agentloop.max_scored_tokens", default=None)
-            or cfg.runner.seq_length
+        raw_seq_len = OmegaConf.select(cfg, "runner.seq_length", default=None)
+        raw_scored = OmegaConf.select(cfg, "agentloop.max_scored_tokens", default=None)
+        assembled = fold_continuous_turns(
+            assembled,
+            max_seq_length=int(raw_seq_len) if raw_seq_len is not None else None,
+            max_scored_tokens=int(raw_scored) if raw_scored is not None else None,
         )
-        assembled = fold_continuous_turns(assembled, max_seq_length=max_fold_len)
     return assembled
 
 

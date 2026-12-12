@@ -100,12 +100,12 @@ def test_p0_1_actor_receive_folds_continuous_turns_with_tis_logprobs_and_max_sco
     Channel path token-for-token including positive-advantage invalid-tool masking.
     """
     # Trajectory 0 (reward=1.0, above group mean 0.5 -> positive advantage):
-    #   Turn 0: prompt=[1,2], output=[10,11], invalid_tool_call -> masked!
-    #   Turn 1: prompt=[1,2,10,11,3], output=[12,13], valid -> folds with Turn 0 (len=7 <= max_scored=10)
-    #   Turn 2: prompt=[1,2,10,11,3,12,13,4,5], output=[14,15,16] -> len=12 > max_scored=10 -> starts new folded row!
+    #   Turn 0: prompt=[1,2], output=[10,11], invalid_tool_call -> masked (0 scored tokens)!
+    #   Turn 1: prompt=[1,2,10,11,3], output=[12,13], valid -> folds with Turn 0 (scored 0+2 <= 4)
+    #   Turn 2: prompt=[1,2,10,11,3,12,13,4,5], output=[14,15,16] -> scored 2+3=5 > max_scored=4 -> starts new folded row!
     # Trajectory 1 (reward=0.0, below group mean 0.5 -> negative advantage):
-    #   Turn 0: prompt=[1,2], output=[20,21], invalid_tool_call -> kept unmasked!
-    #   Turn 1: prompt=[1,2,20,21,6], output=[22,23], valid -> folds with Turn 0 (len=7 <= max_scored=10)
+    #   Turn 0: prompt=[1,2], output=[20,21], invalid_tool_call -> kept unmasked (2 scored tokens)!
+    #   Turn 1: prompt=[1,2,20,21,6], output=[22,23], valid -> folds with Turn 0 (scored 2+2 <= 4)
     payload = GroupPayload(
         group_id=42,
         parts=[
@@ -215,7 +215,7 @@ def test_p0_1_actor_receive_folds_continuous_turns_with_tis_logprobs_and_max_sco
     actor.cfg = OmegaConf.create(
         {
             "runner": {"seq_length": 65536},
-            "agentloop": {"max_scored_tokens": 10},
+            "agentloop": {"max_scored_tokens": 4},
             "algorithm": {"recompute_logprobs": True},
             "rollout": {"return_logprobs": True},
             "session_server": {"fold_continuous_turns": True},
@@ -226,9 +226,9 @@ def test_p0_1_actor_receive_folds_continuous_turns_with_tis_logprobs_and_max_sco
     assert payload_ch.removed_keys == [42]
 
     # 5 raw turns fold into 3 sequences:
-    #   row 0: traj 0 turns 0+1 (len 7 <= 10)
-    #   row 1: traj 0 turn 2    (len 12 > 10, split by max_scored_tokens=10, NOT seq_length=65536)
-    #   row 2: traj 1 turns 0+1 (len 7 <= 10)
+    #   row 0: traj 0 turns 0+1 (scored 0+2=2 <= 4, total len 7 <= 65536)
+    #   row 1: traj 0 turn 2    (scored 2+3=5 > max_scored_tokens=4 -> split!)
+    #   row 2: traj 1 turns 0+1 (scored 2+2=4 <= 4, total len 7 <= 65536)
     assert result.num_sequence == 3
     assert result.group_id == 42
     assert result.task_name == "libero"
