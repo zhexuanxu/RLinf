@@ -696,13 +696,30 @@ def resolve_colocation_node_rank(*specs: Any) -> Optional[int]:
         The node rank to place on, or None if no spec names a launched group.
     """
     from ..manager import WorkerAddress, WorkerManager
+    from ..worker import WorkerGroup
 
     for spec in specs:
         if spec is None:
             continue
-        # Groups are looked up by name whether they arrive as objects or strings:
-        # a group's own worker list holds ranks and actor handles, not placements.
-        for group_name in resolve_group_names(spec):
+        items = [spec] if isinstance(spec, (str, WorkerGroup)) else list(spec)
+        for item in items:
+            if isinstance(item, WorkerGroup):
+                # Prefer launch-time placement when available on the WorkerGroup:
+                # remote Ray actor __init__ registers with WorkerManager
+                # asynchronously, so querying WorkerManager immediately after
+                # launch() can race and miss the group's node rank.
+                get_node_rank = getattr(item, "get_node_rank", None)
+                if callable(get_node_rank):
+                    node_rank = get_node_rank(0)
+                    if node_rank is not None:
+                        return node_rank
+                group_name = item.worker_group_name
+            elif isinstance(item, str):
+                group_name = item
+            else:
+                raise TypeError(
+                    f"Expected a WorkerGroup or a group name, got {type(item)}."
+                )
             worker_info = WorkerManager.get_proxy().get_worker_info(
                 WorkerAddress(root_group_name=group_name, ranks=0)
             )

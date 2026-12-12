@@ -22,6 +22,7 @@ import pickle
 import sys
 import types
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -461,3 +462,120 @@ def test_mm_shm_wrap_and_unwrap_enabled_under_skip_tokenizer_init(monkeypatch):
     req3 = _FakeReq(_FakeMMOut([_FakeItem(t0)]))
     mm_shm.wrap_shm_features(req3)
     assert isinstance(req3.mm_inputs.mm_items[0].feature, torch.Tensor)
+
+
+# ---------------------------------------------------------------------------
+# Fix 5: SessionPayload channels stay colocated on each SessionServer's node
+# ---------------------------------------------------------------------------
+
+
+def test_async_agent_runner_pins_session_payload_channels_to_server_node_ranks(
+    monkeypatch,
+):
+    import rlinf.runners.async_agent_runner as runner_mod
+    import rlinf.workers.rollout.session_server.payload as payload_mod
+    from rlinf.scheduler.cluster.utils import resolve_colocation_node_rank
+    from rlinf.scheduler.worker.worker_group import WorkerGroup
+
+    # Build 16 WorkerGroup stubs launched onto non-trivial node ranks (matching
+    # a 16-node cluster) BEFORE WorkerManager has registered any remote actor.
+    node_ranks = [0, 7, 2, 15, 4, 1, 9, 12, 3, 14, 6, 8, 10, 5, 13, 11]
+    servers = []
+    for idx, node_rank in enumerate(node_ranks):
+        grp = WorkerGroup.__new__(WorkerGroup)
+        grp._worker_group_name = f"SessionServer_{idx}"
+        grp._placements = [SimpleNamespace(rank=0, cluster_node_rank=node_rank)]
+        grp._placement_strategy = None
+        grp._cluster = None
+        servers.append(grp)
+
+    # Simulate the async-launch race: WorkerManager returns None because the
+    # remote SessionServer actors have not finished __init__ yet.
+    import rlinf.scheduler.manager as manager_mod
+
+    monkeypatch.setattr(
+        manager_mod.WorkerManager,
+        "get_proxy",
+        staticmethod(lambda: SimpleNamespace(get_worker_info=lambda _addr: None)),
+    )
+
+    # Belt #1: resolve_colocation_node_rank resolves synchronously from _placements.
+    for grp, expected_node in zip(servers, node_ranks):
+        assert grp.get_node_rank(0) == expected_node
+        assert resolve_colocation_node_rank([grp]) == expected_node
+
+    # Belt #2: AsyncAgentRunner passes explicit node_rank to create_payload_channels
+    # so all 16 * 4 = 64 SessionPayload channels distribute 4-per-node across h1..h16.
+    created: list[tuple[str, int | None]] = []
+
+    def _fake_channel_create(name, *args, node_rank=None, **kwargs):
+        created.append((name, node_rank))
+        return SimpleNamespace(name=name, node_rank=node_rank)
+
+    monkeypatch.setattr(payload_mod.Channel, "create", staticmethod(_fake_channel_create))
+    monkeypatch.setattr(runner_mod.Channel, "create", staticmethod(_fake_channel_create))
+
+    def _fake_super_init(
+        self,
+        cfg,
+        placement,
+        train_dataset,
+        val_dataset,
+        rollout,
+        inference,
+        actor,
+        reward,
+        agent_loop,
+        tool_workers,
+        solid_rollouts,
+    ):
+        self.cfg = cfg
+        self.component_placement = placement
+        self.global_steps = 0
+
+    monkeypatch.setattr(runner_mod.AgentRunner, "__init__", _fake_super_init)
+
+    cfg = OmegaConf.create(
+        {
+            "algorithm": {"recompute_logprobs": True},
+            "rollout": {"pause_mode": "pause"},
+            "session_server": {"payload_shards": 4},
+        }
+    )
+    placement = SimpleNamespace(
+        is_disaggregated=False,
+        is_collocated=True,
+        rollout_num_model_instances=32,
+    )
+
+    runner = runner_mod.AsyncAgentRunner(
+        cfg=cfg,
+        placement=placement,
+        train_dataset=None,
+        val_dataset=None,
+        rollout=None,
+        inference=None,
+        actor=None,
+        reward=None,
+        agent_loop=None,
+        rollout_buffer=None,
+        session_servers=servers,
+        session_router=None,
+    )
+
+    payload_creations = [
+        (name, nr) for name, nr in created if name.startswith("SessionPayload-")
+    ]
+    assert len(payload_creations) == 64
+    assert len(runner._session_payload_channels) == 16
+
+    per_node_counts: dict[int, int] = {}
+    for server_idx, expected_node in enumerate(node_ranks):
+        shard_channels = runner._session_payload_channels[server_idx]
+        assert len(shard_channels) == 4
+        for shard_idx, ch in enumerate(shard_channels):
+            assert ch.name == f"SessionPayload-{server_idx}_{shard_idx}"
+            assert ch.node_rank == expected_node
+            per_node_counts[ch.node_rank] = per_node_counts.get(ch.node_rank, 0) + 1
+
+    assert per_node_counts == dict.fromkeys(range(16), 4)

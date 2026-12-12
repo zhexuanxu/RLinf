@@ -18,7 +18,7 @@ import logging
 import os
 import time
 import typing
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 from omegaconf.dictconfig import DictConfig
 from torch.utils.data import Dataset
@@ -46,6 +46,30 @@ if typing.TYPE_CHECKING:
     from rlinf.workers.rollout.vllm.vllm_worker import VLLMWorker
 
 logging.getLogger().setLevel(logging.INFO)
+
+
+def _resolve_session_server_node_rank(server: Any) -> Optional[int]:
+    """Resolve the cluster node rank hosting rank 0 of a SessionServer group."""
+    get_node_rank = getattr(server, "get_node_rank", None)
+    if callable(get_node_rank):
+        node_rank = get_node_rank(0)
+        if node_rank is not None:
+            return int(node_rank)
+    placements = getattr(server, "_placements", None) or ()
+    for placement in placements:
+        if getattr(placement, "rank", None) == 0:
+            node_rank = getattr(placement, "cluster_node_rank", None)
+            if node_rank is not None:
+                return int(node_rank)
+    strategy = getattr(server, "_placement_strategy", None)
+    cluster = getattr(server, "_cluster", None)
+    if strategy is not None and cluster is not None:
+        for placement in strategy.get_placement(
+            cluster, getattr(server, "_isolate_gpu", True)
+        ):
+            if placement.rank == 0:
+                return int(placement.cluster_node_rank)
+    return None
 
 
 class AsyncAgentRunner(AgentRunner):
@@ -129,6 +153,7 @@ class AsyncAgentRunner(AgentRunner):
                         f"SessionPayload-{server_index}",
                         num_shards=cfg.session_server.payload_shards,
                         producer=server,
+                        node_rank=_resolve_session_server_node_rank(server),
                     )
                 )
         # Resident serve() handles, filled by _start_session_servers and
