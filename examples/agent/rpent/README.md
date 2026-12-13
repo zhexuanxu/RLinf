@@ -1,6 +1,9 @@
-# RPent Multi-Turn Embodied GRPO Training (Harness v2)
+# RPent Multi-Turn Embodied GRPO Training (Harness v2 — `harness-v2-rl` Branch)
 
-This example trains Vision-Language-Action reasoning models (`Qwen3.5-4B` through `Qwen3.8-27B`) with **synchronous oversampled GRPO** or **collocated asynchronous GRPO** across up to 5 manipulation simulators (`libero`, `robotwin`, `robodojo`, `robolab`, `metaworld`; plus `robocasa`) served by [RPent](https://github.com/RLinf/RPent).
+This example trains Vision-Language-Action reasoning models (`Qwen3.5-4B` through `Qwen3.8-27B`) with **synchronous oversampled GRPO** or **collocated asynchronous GRPO** across up to 7 embodied environments (`robolab`, `libero`, `maniskill`, `metaworld`, `robopaint`, `robotwin`, `robodojo`; plus `robocasa` and `robouniverse`) served by [RPent (`harness-v2-rl`)](https://github.com/zhexuanxu/RPent/tree/harness-v2-rl).
+
+> **Branch & Checkpoint Pairing (`Qwen3.8-27B-Step120`)**:
+> This `harness-v2-rl` branch is the exact archived training & deployment codebase that produced the **Stage 1 (`global_step_60` / `65`)** and **Stage 2 (`global_step_120`)** `Qwen3.8-27B` checkpoints using the **single-tool-per-turn** Harness v2 RL workflow (`max_turns=40`, `max_actions_per_call=4`, 4 unified RGB-D tools: `view_env`, `segment`, `back_project`, `execute_actions`). Always pair `RLinf@harness-v2-rl` with `RPent@harness-v2-rl` when reproducing training, running simulation evals, or deploying to physical Franka robots.
 
 ## Architecture & Config Matrix
 
@@ -155,6 +158,31 @@ RPENT_ROOT=/path/to/rpent_ppo RPENT_MODEL_PATH=/path/to/Qwen3.5-4B-SFT \
   --config-name train_qwen3.5_4b_rpent_async_grpo \
   runner.max_steps=100
 ```
+
+### 4. Serving `Qwen3.8-27B-Step120` (HF Export) & Real-Robot / Eval Launch
+
+Each Megatron checkpoint exports a standalone HuggingFace directory under `checkpoints/global_step_<N>/actor/hf_checkpoint/` (~51 GB BF16 safetensors + tokenizer + `chat_template.jinja`) that can be copied to any GPU cluster (H100 / A800 / A100) and served directly with SGLang:
+
+```bash
+# Serve Base (GPUs 0-3, TP=4, port 30100) and Step120 (GPUs 4-7, TP=4, port 30121)
+# Context length 98304 (96k) safely fits 48k multi-turn compacted history + 16k Base response tokens.
+SGLANG_PYTHON_BIN=/opt/venv/reason/bin/python \
+  bash /path/to/RPent/tools/rl/real_franka/launch_sglang_tp4.sh \
+  --model-path /path/to/Qwen3.8-27B \
+  --model-name Qwen3.8-27B-Base \
+  --gpus 0,1,2,3 --port 30100 --dist-port 31100
+
+SGLANG_PYTHON_BIN=/opt/venv/reason/bin/python \
+  bash /path/to/RPent/tools/rl/real_franka/launch_sglang_tp4.sh \
+  --model-path /path/to/Qwen3.8-27B-Step120 \
+  --model-name Qwen3.8-27B-Step120 \
+  --gpus 4,5,6,7 --port 30121 --dist-port 31121
+```
+
+- **Per-turn max response tokens**:
+  - **`Qwen3.8-27B-Base`**: Set `--max-response-tokens 16384` (16k per turn) — Base performs much longer chain-of-thought reasoning than RL checkpoints and frequently truncates mid-`<think>` at `8192`.
+  - **`Qwen3.8-27B-Step120` / `Step60`**: Default `--max-response-tokens 8192` (matches RL training budget; override via CLI if needed).
+- **Zero-Shot Physical Franka Deployment (Single-Arm & Dual-Arm)**: Follow [`RPent/robots/rl/REAL_FRANKA_GUIDE.md`](https://github.com/zhexuanxu/RPent/blob/harness-v2-rl/robots/rl/REAL_FRANKA_GUIDE.md) and the sanitized launcher scripts in [`RPent/tools/rl/real_franka/`](https://github.com/zhexuanxu/RPent/tree/harness-v2-rl/tools/rl/real_franka).
 
 ## Run RoboPaint
 
@@ -315,6 +343,16 @@ The issues below are **general, recurring failure modes** when scaling multimoda
 | **Shared BeeGFS/NFS short-reads & container `/` overlay eviction** | Concurrent module/asset reads across dozens of workers trigger short-reads; staging into `/` container overlay can cause pod eviction. | When on affected shared filesystems, stage repos/venvs/assets into `/dev/shm/rpent_ppo` (RAM tmpfs) and point Ray `--temp-dir` there. |
 | **Simulator-side issues (Vulkan `ERROR_DEVICE_LOST`, air-gapped `omniverse.toml`, IsaacSim VRAM budget, RoboLab missing contact prims, `PYTHONPATH` isolation)** | See dedicated simulator troubleshooting guide. | Follow the pre-flight checklist and pitfalls table in [`RPent/robots/rl/README.md`](https://github.com/zhexuanxu/RPent/blob/harness-v2-rl/robots/rl/README.md). |
 | **Single broken task or transient simulator HTTP 500 kills an entire multi-node async RL run** | `RPentAgentLoopWorker.run_one_query` previously re-raised `RPentEpisodeError` after exhausting retries, crashing the whole Ray training job on one bad scene/task. | In async mode (`runner.synchronous=false`), `rlinf/agents/rpent/agent_loop.py` converts post-retry `RPentEpisodeError` into `GroupDiscarded(reason=f"rpent_{exc.kind}")`, letting `RolloutBufferWorker` cleanly release the slot and schedule the next task while synchronous mode still fails fast. |
+
+### 9. 80-GPU 27B Late-Stage Training & Resume Pitfalls (Resolved in `harness-v2-rl`)
+
+| Issue / Failure | Root Cause | Fix & Operational Guidance |
+| :--- | :--- | :--- |
+| **Megatron HDO CPU-offload resume silently rolls weights back to Step 0** | On `load_checkpoint` with `use_distributed_optimizer + optimizer_cpu_offload` (HDO), Megatron's `dummy_step()` overwrites the local `1/DP` GPU weight shard with Step-0 FP32 CPU params before `load_parameter_state` syncs HDO sub-optimizers. | Fixed in `RLinf@d7b4d22` (`megatron_model_manager.py`): after checkpoint load, synchronize HDO FP32 master params to sub-optimizers, copy main params forward to local GPU shards (never call `reload_model_params()`), and `all_gather` across DP before first sync/step. |
+| **Hybrid GDN/Mamba SGLang rollout caps at `bs=31` under 27B TP=2** | Default `mamba_full_memory_ratio` left only `93` Mamba slots, throttling CUDA Graph execution well below `cuda_graph_max_bs=64`, while static modulo replica routing caused tail stragglers. | Fixed in `RLinf@54218a1` (`train_qwen3.8_27b_rpent_async_base.yaml`): explicitly set `rollout.sglang.mamba_full_memory_ratio: 0.65` (221 slots, full `bs=64` graphs) and switch episode affinity to dynamic Least-Inflight routing. |
+| **Invalid tool-call turns leak positive advantage or drop negative gradient** | Unconditionally zeroing `response_mask` on retried invalid turns removed negative punishment on `A_i < 0` trajectories, while unmasked terminal invalid turns received positive reinforcement when `R_i >= mean_r`. | Fixed in `RLinf@6b5c84d` (`agent_loop.py` / `reasoning_results.py`): track `invalid_response_mask` per turn and gate by group reward sign (`mask=0` when `R_i >= mean_r`, keep `1` when `R_i < mean_r`). |
+| **Stage 3 crashes with `RPentEpisodeError: Expected a finite terminal RoboPaint reward in [0, 1], found None`** | Under heavy 7-env load, Unity shutdown inside `LocalRoboPaintEnv._settle()` can time out (`RuntimeError: 1 Unity processes did not exit`) after setting `episode_ended=True` and before scoring, previously returning HTTP `200` with `done=True, reward=None` which RLinf strictly treats as fatal (`retryable=False`). | Fixed in `RPent@921b663` (`robots/rl/envs/robopaint.py` & `robots/rl/pool/worker.py`): raised `SIGKILL` reap grace to `10s`, wrapped `_close_player()` / unexpected `_step()` exceptions into retryable `RoboPaintError` latching `infrastructure_error`, and added a hard `WorkerInfrastructureError` guard in `worker.py` returning HTTP `503` whenever `done=True` lacks a settled `reward` (cleanly recycled by `SimPoolManager` and retried/discarded by RLinf). |
+| **Cross-stage handoff fails with DataLoader / difficulty-sampler task mismatch** | Resuming Stage 2 (7-Env) or Stage 3 (Sim2Real) from a Stage 1/2 `checkpoints/global_step_N/` directory that includes `data/data.pt` attempts to load mismatched task lists. | Always create a `handoff_from_stage<K>/global_step_<N>/` directory containing a symlink to **`actor/` ONLY** (omitting `data/`), so Megatron inherits weights + optimizer momentum while `RolloutBuffer` initializes fresh stage datasets cleanly. |
 
 ---
 
