@@ -610,13 +610,22 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
         assert base_cfg.get("session_server", None) is None
 
         seven_pool_episodes = {
-            "robouniverse": 368,
-            "robolab": 152,
-            "robotwin": 352,
-            "maniskill": 304,
-            "libero": 272,
-            "metaworld": 192,
-            "robopaint": 240,
+            "robouniverse": 440,
+            "robolab": 168,
+            "robotwin": 288,
+            "maniskill": 288,
+            "libero": 240,
+            "metaworld": 168,
+            "robopaint": 176,
+        }
+        seven_pool_buf = {
+            "robouniverse": 112,
+            "robolab": 64,
+            "robotwin": 76,
+            "maniskill": 64,
+            "libero": 60,
+            "metaworld": 40,
+            "robopaint": 48,
         }
         expected_stages = [
             (
@@ -653,6 +662,7 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
                     "robopaint": 80,
                 },
                 2048,
+                256,
             ),
             (
                 "train_qwen3.8_27b_rpent_async_grpo_stage2_7env_176gpu",
@@ -678,16 +688,9 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
                     "robopaint": 18,
                 },
                 seven_pool_episodes,
-                {
-                    "robouniverse": 96,
-                    "robolab": 56,
-                    "robotwin": 80,
-                    "maniskill": 72,
-                    "libero": 64,
-                    "metaworld": 42,
-                    "robopaint": 52,
-                },
-                1880,
+                seven_pool_buf,
+                1768,
+                221,
             ),
             (
                 "train_qwen3.8_27b_rpent_async_grpo_stage3_7env_sim2real_176gpu",
@@ -713,16 +716,9 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
                     "robopaint": 18,
                 },
                 seven_pool_episodes,
-                {
-                    "robouniverse": 96,
-                    "robolab": 56,
-                    "robotwin": 80,
-                    "maniskill": 72,
-                    "libero": 64,
-                    "metaworld": 42,
-                    "robopaint": 52,
-                },
-                1880,
+                seven_pool_buf,
+                1768,
+                221,
             ),
         ]
 
@@ -736,6 +732,7 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
             exp_episodes,
             exp_buf,
             total_episodes,
+            exp_sampling_bs,
         ) in expected_stages:
             cfg = compose(config_name=cfg_name)
             validate_rpent_async_cfg(cfg)
@@ -746,6 +743,7 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
 
             assert cfg.runner.max_steps == max_steps
             assert cfg.data.rollout_batch_size == 128
+            assert cfg.data.sampling_batch_size == exp_sampling_bs
             assert cfg.rollout_buffer.max_inflight_groups is None
             assert not cfg.rollout_buffer.get("max_inflight_per_task")
             assert cfg.rollout_buffer.max_buffered_groups == 512
@@ -761,7 +759,8 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
             assert dict(cfg.rollout_buffer.max_groups_per_task) == exp_max
             assert dict(cfg.rollout_buffer.max_buffered_per_task) == exp_buf
             assert sum(exp_episodes.values()) == total_episodes
-            assert sum(exp_buf.values()) <= 512
+            assert sum(exp_episodes.values()) == exp_sampling_bs * 8
+            assert sum(dict(cfg.rollout_buffer.max_buffered_per_task).values()) <= cfg.rollout_buffer.max_buffered_groups
             assert sum(exp_max.values()) >= 128
             sims = mixed_simulators(cfg)
             ds = ConcatDataset([_DummyDataset(128, name) for name in sims])
@@ -803,19 +802,20 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
             assert cfg.session_server.early_close_trajectories is True
             assert cfg.session_server.notify_trajectory_finished is True
 
-            # Verify 8-node 63-GPU (2,106w) physical pool capacity passes validate_sim_pool_capacity
+            # Verify 9-node 70-GPU (1,920w) physical pool capacity passes validate_sim_pool_capacity
             if "robouniverse" in sims:
-                phys_workers_2106 = {
-                    "robouniverse": 384,
-                    "robolab": 160,
-                    "robotwin": 370,
-                    "maniskill": 390,
-                    "libero": 310,
-                    "metaworld": 246,
-                    "robopaint": 246,
+                phys_workers_1920 = {
+                    "robouniverse": 460,
+                    "robolab": 180,
+                    "robotwin": 304,
+                    "maniskill": 336,
+                    "libero": 256,
+                    "metaworld": 192,
+                    "robopaint": 192,
                 }
+                assert sum(phys_workers_1920.values()) == 1920
                 ep_by_url = {
-                    spec.endpoint: phys_workers_2106[name]
+                    spec.endpoint: phys_workers_1920[name]
                     for name, spec in sims.items()
                 }
                 statuses = validate_sim_pool_capacity(
@@ -832,8 +832,13 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
                         "active_sessions": 0,
                     },
                 )
-                assert statuses["robouniverse"]["required"] == 368
-                assert statuses["robolab"]["required"] == 152
+                assert statuses["robouniverse"]["required"] == 440
+                assert statuses["robolab"]["required"] == 168
+                assert statuses["robotwin"]["required"] == 288
+                assert statuses["maniskill"]["required"] == 288
+                assert statuses["libero"]["required"] == 240
+                assert statuses["metaworld"]["required"] == 168
+                assert statuses["robopaint"]["required"] == 176
 
         # Omitted notification flags should also follow the pool budgets.
         defaults = compose(

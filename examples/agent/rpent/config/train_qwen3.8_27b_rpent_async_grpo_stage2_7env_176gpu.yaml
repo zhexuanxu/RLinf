@@ -1,6 +1,6 @@
-# Stage 2 (Steps 71-130, 60 steps from global_step_70): Full 7-Env Single+Dual-Arm Scaling + RoboUniverse + LIBERO-PRO 20 Suites — 192-GPU (128 RL + 64 healthy Env GPUs across 8 nodes) Async RL
+# Stage 2 (Steps 71-130, 60 steps from global_step_70): Full 7-Env Single+Dual-Arm Scaling + RoboUniverse + LIBERO-PRO 20 Suites — 198-GPU (128 RL + 70 healthy Env GPUs across 9 nodes) Async RL
 # Total: 128x H100 (16 RL nodes: h1..h16, 32x TP=4 SGLang / TP=4 CP=2 DP=16 Megatron, 128/16 = 8 groups/DP)
-#      +  64x healthy H100 across 8 env nodes (5x Group A4 [4+2+2] + 3x Group B [3+2+3])
+#      +  70x healthy H100 across 9 env nodes (7x Group A4 [4+2+2] + 1x henv_2 [7-GPU 3+2+2] + 1x henv_10 [7-GPU I7 4+2+1] = 1,920 physical workers)
 #
 # Each pool limits active trajectories via sampling_episodes.
 # Every group holds one buffer slot until it is discarded or used for training.
@@ -45,7 +45,7 @@ agentloop:
 
 data:
   rollout_batch_size: 128
-  sampling_batch_size: 256
+  sampling_batch_size: 221
 
 env:
   rpent: ${stage2_7env_176gpu_pools}
@@ -55,39 +55,39 @@ stage2_7env_176gpu_pools:
     endpoint: ${oc.env:ROBOUNIVERSE_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28568}
     train_data_paths: ${oc.env:ROBOUNIVERSE_TRAIN_JSONL,${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robouniverse/train.jsonl}
     rollout_episodes: 80      # min floor: 10 groups x 8 episodes
-    sampling_episodes: 368
+    sampling_episodes: 440
   robolab:
     endpoint: ${oc.env:ROBOLAB_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28564}
     train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robolab/train.jsonl
     rollout_episodes: 64      # min floor: 8 groups x 8 episodes
-    sampling_episodes: 152
+    sampling_episodes: 168
   robotwin:
     endpoint: ${oc.env:ROBOTWIN_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28562}
     train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robotwin/train.jsonl
     rollout_episodes: 96      # min floor: 12 groups x 8 episodes
-    sampling_episodes: 352
+    sampling_episodes: 288
   maniskill:
     endpoint: ${oc.env:MANISKILL_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28567}
     train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/maniskill/train.jsonl
     rollout_episodes: 64      # min floor: 8 groups x 8 episodes
-    sampling_episodes: 304
+    sampling_episodes: 288
   libero:
     endpoint: ${oc.env:LIBERO_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28561}
     train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/libero/stage23_train.jsonl
     rollout_episodes: 80      # min floor: 10 groups x 8 episodes
-    sampling_episodes: 272
+    sampling_episodes: 240
   metaworld:
     endpoint: ${oc.env:METAWORLD_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28565}
     train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/metaworld/ml45-train.jsonl
     rollout_episodes: 32      # min floor: 4 groups x 8 episodes
-    sampling_episodes: 192
+    sampling_episodes: 168
   robopaint:
     endpoint: ${oc.env:ROBOPAINT_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28566}
     train_data_paths:
       - ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robopaint/stage1/train.jsonl
       - ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robopaint/stage2/train.jsonl
     rollout_episodes: 64      # min floor: 8 groups x 8 episodes
-    sampling_episodes: 240
+    sampling_episodes: 176
     max_actions_per_call: 16
     max_episode_steps: 32
     image_size: 512
@@ -112,13 +112,13 @@ rollout_buffer:
     metaworld: 10
     robopaint: 18
   max_buffered_per_task:
-    robouniverse: 96
-    robolab: 56
-    robotwin: 80
-    maniskill: 72
-    libero: 64
-    metaworld: 42
-    robopaint: 52
+    robouniverse: 112
+    robolab: 64
+    robotwin: 76
+    maniskill: 64
+    libero: 60
+    metaworld: 40
+    robopaint: 48
   difficulty_sampler:
     enabled: true
     mastered_weight: 0.15
