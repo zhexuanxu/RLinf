@@ -610,7 +610,7 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
         assert base_cfg.get("session_server", None) is None
 
         seven_pool_episodes = {
-            "robouniverse": 440,
+            "robouniverse": 384,
             "robolab": 168,
             "robotwin": 288,
             "maniskill": 288,
@@ -689,8 +689,8 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
                 },
                 seven_pool_episodes,
                 seven_pool_buf,
-                1768,
-                221,
+                1712,
+                214,
             ),
             (
                 "train_qwen3.8_27b_rpent_async_grpo_stage3_7env_sim2real_176gpu",
@@ -717,8 +717,8 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
                 },
                 seven_pool_episodes,
                 seven_pool_buf,
-                1768,
-                221,
+                1712,
+                214,
             ),
         ]
 
@@ -804,6 +804,7 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
 
             # Verify 9-node 70-GPU (1,920w) physical pool capacity passes validate_sim_pool_capacity
             if "robouniverse" in sims:
+                assert float(cfg.tools.rpent.open_timeout_s) == pytest.approx(900.0)
                 phys_workers_1920 = {
                     "robouniverse": 460,
                     "robolab": 180,
@@ -832,7 +833,7 @@ def test_p0_3_hydra_compose_base_tp4_and_176gpu_configs(monkeypatch):
                         "active_sessions": 0,
                     },
                 )
-                assert statuses["robouniverse"]["required"] == 440
+                assert statuses["robouniverse"]["required"] == 384
                 assert statuses["robolab"]["required"] == 168
                 assert statuses["robotwin"]["required"] == 288
                 assert statuses["maniskill"]["required"] == 288
@@ -1967,3 +1968,61 @@ def test_early_close_duplicate_close_retry_and_midgroup_abort_drop_zero_episode_
         assert metrics["dropped_rpent_tool_transport"] == 1
 
     asyncio.run(_run())
+
+
+def test_rpent_agent_loop_forwards_open_timeout_s_to_sim_client(monkeypatch):
+    """RPentAgentLoopWorker._open_session and _run_episode forward tools.rpent.open_timeout_s
+    to SimPoolClient.open_session so robouniverse is not capped at the 360s client default.
+    """
+    import rlinf.agents.rpent.agent_loop as rpent_loop_mod
+    from rlinf.agents.rpent.agent_loop import RPentAgentLoopWorker
+
+    seen_calls: list[dict[str, Any]] = []
+
+    class _RecordingSimPoolClient:
+        def __init__(self, http_client):
+            self._http = http_client
+
+        async def open_session(self, endpoint, task, **kwargs):
+            seen_calls.append({"endpoint": endpoint, "task": task, "kwargs": kwargs})
+            return {"session_id": ""}, []
+
+    monkeypatch.setattr(rpent_loop_mod, "SimPoolClient", _RecordingSimPoolClient)
+
+    worker = RPentAgentLoopWorker.__new__(RPentAgentLoopWorker)
+    worker.cfg = OmegaConf.create(
+        {
+            "runner": {"seq_length": 32768, "task_type": "reasoning_rl"},
+            "tools": {"rpent": {"open_timeout_s": 900, "tool_timeout_s": 300}},
+            "agentloop": {
+                "max_turns": 4,
+                "episode_timeout_s": 1800,
+                "merge_prefix_turns": False,
+            },
+            "algorithm": {"sampling_params": {"max_new_tokens": 8192}},
+        }
+    )
+    worker._simulators = {}
+    worker._default_endpoint = "http://127.0.0.1:28568"
+    worker._http = SimpleNamespace()
+    worker._episode_sem = None
+    worker._thinking_enabled = True
+    worker.session_server_client = None
+
+    task = {"environment": "robouniverse", "case": "agilex:demo", "seed": 0}
+
+    async def _run():
+        await worker._open_session(
+            worker._http,
+            "http://127.0.0.1:28568",
+            task,
+            open_timeout_s=900.0,
+        )
+        with pytest.raises(rpent_loop_mod.RPentEpisodeError, match="nonempty simulator session_id"):
+            await worker._run_episode(task)
+
+    asyncio.run(_run())
+
+    assert len(seen_calls) == 2
+    assert seen_calls[0]["kwargs"]["open_timeout_s"] == pytest.approx(900.0)
+    assert seen_calls[1]["kwargs"]["open_timeout_s"] == pytest.approx(900.0)

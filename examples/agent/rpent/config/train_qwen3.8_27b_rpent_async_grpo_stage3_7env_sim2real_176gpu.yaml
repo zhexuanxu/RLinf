@@ -49,7 +49,11 @@ agentloop:
 
 data:
   rollout_batch_size: 128
-  sampling_batch_size: 221
+  sampling_batch_size: 214
+
+tools:
+  rpent:
+    open_timeout_s: 900
 
 env:
   rpent: ${stage3_7env_sim2real_176gpu_pools}
@@ -59,7 +63,7 @@ stage3_7env_sim2real_176gpu_pools:
     endpoint: ${oc.env:ROBOUNIVERSE_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28568}
     train_data_paths: ${oc.env:ROBOUNIVERSE_TRAIN_JSONL,${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robouniverse/train.jsonl}
     rollout_episodes: 80      # min floor: 10 groups x 8 episodes
-    sampling_episodes: 440
+    sampling_episodes: 384
   robolab:
     endpoint: ${oc.env:ROBOLAB_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28564}
     train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robolab/train.jsonl

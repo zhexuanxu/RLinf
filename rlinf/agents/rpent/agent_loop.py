@@ -428,7 +428,12 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         return min(max_new, seq_limit - prompt_len)
 
     async def _open_session(
-        self, client: httpx.AsyncClient, endpoint: str, task: dict[str, Any]
+        self,
+        client: httpx.AsyncClient,
+        endpoint: str,
+        task: dict[str, Any],
+        *,
+        open_timeout_s: float | None = None,
     ) -> tuple[dict[str, Any], list[bytes]]:
         """Open a simulator session, falling back across ``fallback_seeds`` if needed."""
         rpent = self.cfg.tools.rpent
@@ -482,6 +487,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                     else None
                 ),
                 max_infra_retries=0,
+                open_timeout_s=open_timeout_s,
             )
         except SimPoolClientError as exc:
             raise RPentEpisodeError(
@@ -992,7 +998,10 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             queue_s = open_started - started
             try:
                 opened, initial_images = await asyncio.wait_for(
-                    self._open_session(client, endpoint, task), timeout=open_timeout_s
+                    self._open_session(
+                        client, endpoint, task, open_timeout_s=open_timeout_s
+                    ),
+                    timeout=open_timeout_s,
                 )
             except asyncio.TimeoutError as exc:
                 raise RPentEpisodeError(
