@@ -2026,3 +2026,143 @@ def test_rpent_agent_loop_forwards_open_timeout_s_to_sim_client(monkeypatch):
     assert len(seen_calls) == 2
     assert seen_calls[0]["kwargs"]["open_timeout_s"] == pytest.approx(900.0)
     assert seen_calls[1]["kwargs"]["open_timeout_s"] == pytest.approx(900.0)
+
+
+def test_rpent_agent_loop_forwards_sim2real_group_seed_and_keeps_legacy_stub_compat(
+    monkeypatch,
+):
+    """RPentAgentLoopWorker reads SessionBinding.group_id from _session_binding and forwards
+    it as sim2real_group_seed to SimPoolClient.open_session while remaining compatible with
+    legacy open_session/_open_session mocks lacking that keyword argument.
+    """
+    import contextvars
+
+    import rlinf.agents.rpent.agent_loop as rpent_loop_mod
+    from rlinf.agents.rpent.agent_loop import RPentAgentLoopWorker
+
+    seen_calls: list[dict[str, Any]] = []
+
+    class _RecordingSimPoolClient:
+        def __init__(self, http_client):
+            self._http = http_client
+
+        async def open_session(self, endpoint, task, **kwargs):
+            seen_calls.append({"endpoint": endpoint, "task": task, "kwargs": kwargs})
+            return {"session_id": ""}, []
+
+    class _LegacySimPoolClient:
+        def __init__(self, http_client):
+            self._http = http_client
+
+        async def open_session(
+            self,
+            endpoint,
+            task,
+            *,
+            cohort_id=None,
+            max_episode_steps=10000,
+            image_size=None,
+            max_actions_per_call=4,
+            max_parallel_read_calls=None,
+            reasoning=True,
+            include_jaw_mm=True,
+            record_artifacts=False,
+            output_dir=None,
+            max_infra_retries=0,
+            open_timeout_s=None,
+        ):
+            seen_calls.append({"legacy": True, "open_timeout_s": open_timeout_s})
+            return {"session_id": ""}, []
+
+    def _make_worker():
+        worker = RPentAgentLoopWorker.__new__(RPentAgentLoopWorker)
+        worker.cfg = OmegaConf.create(
+            {
+                "runner": {"seq_length": 32768, "task_type": "reasoning_rl"},
+                "tools": {"rpent": {"open_timeout_s": 900, "tool_timeout_s": 300}},
+                "agentloop": {
+                    "max_turns": 4,
+                    "episode_timeout_s": 1800,
+                    "merge_prefix_turns": False,
+                },
+                "algorithm": {"sampling_params": {"max_new_tokens": 8192}},
+            }
+        )
+        worker._simulators = {}
+        worker._default_endpoint = "http://127.0.0.1:28561"
+        worker._http = SimpleNamespace()
+        worker._episode_sem = None
+        worker._thinking_enabled = True
+        worker.session_server_client = None
+        worker._session_binding = contextvars.ContextVar(
+            "test_rpent_session_binding", default=None
+        )
+        return worker
+
+    task = {
+        "environment": "libero",
+        "suite": "libero_spatial",
+        "task_name": "pick_bowl",
+        "libero_type": "pro",
+        "seed": 0,
+    }
+
+    monkeypatch.setattr(rpent_loop_mod, "SimPoolClient", _RecordingSimPoolClient)
+    worker = _make_worker()
+
+    async def _run():
+        # 1) Unbound context -> sim2real_group_seed omitted
+        with pytest.raises(
+            rpent_loop_mod.RPentEpisodeError, match="nonempty simulator session_id"
+        ):
+            await worker._run_episode(task)
+
+        # 2) Bound to group_id=777 -> forwarded from _run_episode and direct _open_session
+        tok = worker._session_binding.set(SimpleNamespace(group_id=777, traj_index=0))
+        try:
+            with pytest.raises(
+                rpent_loop_mod.RPentEpisodeError, match="nonempty simulator session_id"
+            ):
+                await worker._run_episode(task)
+            await worker._open_session(
+                worker._http, "http://127.0.0.1:28561", task, open_timeout_s=900.0
+            )
+        finally:
+            worker._session_binding.reset(tok)
+
+        # 3) Legacy SimPoolClient without sim2real_group_seed kwarg -> no TypeError
+        monkeypatch.setattr(rpent_loop_mod, "SimPoolClient", _LegacySimPoolClient)
+        tok2 = worker._session_binding.set(SimpleNamespace(group_id=888, traj_index=3))
+        try:
+            with pytest.raises(
+                rpent_loop_mod.RPentEpisodeError, match="nonempty simulator session_id"
+            ):
+                await worker._run_episode(task)
+        finally:
+            worker._session_binding.reset(tok2)
+
+        # 4) Legacy worker._open_session monkeypatch taking only (client, endpoint, task)
+        legacy_open_called = []
+
+        async def _legacy_open(_client, _endpoint, _task):
+            legacy_open_called.append(_task["task_name"])
+            return {"session_id": ""}, []
+
+        worker._open_session = _legacy_open
+        tok3 = worker._session_binding.set(SimpleNamespace(group_id=999, traj_index=1))
+        try:
+            with pytest.raises(
+                rpent_loop_mod.RPentEpisodeError, match="nonempty simulator session_id"
+            ):
+                await worker._run_episode(task)
+        finally:
+            worker._session_binding.reset(tok3)
+        assert legacy_open_called == ["pick_bowl"]
+
+    asyncio.run(_run())
+
+    assert len(seen_calls) == 4
+    assert "sim2real_group_seed" not in seen_calls[0]["kwargs"]
+    assert seen_calls[1]["kwargs"]["sim2real_group_seed"] == 777
+    assert seen_calls[2]["kwargs"]["sim2real_group_seed"] == 777
+    assert seen_calls[3] == {"legacy": True, "open_timeout_s": 900.0}

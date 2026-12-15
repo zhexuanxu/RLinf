@@ -3126,9 +3126,9 @@ def test_async_mixed_simulators_allows_zero_floor_and_validates_88gpu_config() -
     assert int(cfg.agentloop.max_turns_per_env.robodojo) == 60
     assert int(cfg.tools.rpent.max_actions_per_call) == 4
     assert int(cfg.agentloop.max_scored_tokens) == 32768
-    assert int(cfg.agentloop.history_compaction.keep_messages) == 6
-    assert int(cfg.agentloop.history_compaction.keep_recent_images) == 2
-    assert int(cfg.agentloop.history_compaction.keep_recent_thinking) == 2
+    assert int(cfg.agentloop.history_compaction.keep_messages) == 10
+    assert int(cfg.agentloop.history_compaction.keep_recent_images) == 4
+    assert int(cfg.agentloop.history_compaction.keep_recent_thinking) == 4
     assert int(cfg.rollout_buffer.max_inflight_groups) == 160
     assert int(cfg.rollout_buffer.max_buffered_groups) == 288
     assert int(cfg.rollout_buffer.max_dropped_groups_per_step) == 256

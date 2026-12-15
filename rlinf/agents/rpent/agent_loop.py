@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import math
 import os
@@ -427,6 +428,25 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         max_new = int(self.cfg.algorithm.sampling_params.max_new_tokens)
         return min(max_new, seq_limit - prompt_len)
 
+    def _current_sim2real_group_seed(self) -> int | str | None:
+        """Return active GRPO ``group_id`` from ``_session_binding`` when available."""
+        binding_var = getattr(self, "_session_binding", None)
+        binding = binding_var.get() if binding_var is not None else None
+        if binding is None:
+            return None
+        return getattr(binding, "group_id", None)
+
+    @staticmethod
+    def _filter_supported_kwargs(fn: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+        """Keep only keyword arguments accepted by ``fn`` (preserves legacy mocks/stubs)."""
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return kwargs
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return kwargs
+        return {k: v for k, v in kwargs.items() if k in params}
+
     async def _open_session(
         self,
         client: httpx.AsyncClient,
@@ -434,6 +454,7 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         task: dict[str, Any],
         *,
         open_timeout_s: float | None = None,
+        sim2real_group_seed: int | str | None = None,
     ) -> tuple[dict[str, Any], list[bytes]]:
         """Open a simulator session, falling back across ``fallback_seeds`` if needed."""
         rpent = self.cfg.tools.rpent
@@ -466,28 +487,43 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                     rpent.get("require_rgbd_cartesian", True)
                 ),
             }
+        group_seed = (
+            self._current_sim2real_group_seed()
+            if sim2real_group_seed is None
+            else sim2real_group_seed
+        )
         sim_client = SimPoolClient(client)
+        open_kwargs: dict[str, Any] = {
+            "cohort_id": getattr(self, "_generation_cohort_id", None),
+            "max_episode_steps": max_episode_steps,
+            "image_size": None if image_size is None else int(image_size),
+            "max_actions_per_call": (
+                None if max_actions is None else int(max_actions)
+            ),
+            "max_parallel_read_calls": (
+                None if max_parallel_read is None else int(max_parallel_read)
+            ),
+            "reasoning": self._thinking_enabled,
+            "include_jaw_mm": bool(rpent.get("include_jaw_mm", False)),
+            "record_artifacts": bool(rpent.get("record_artifacts", False)),
+            "output_dir": (
+                str(rpent.get("output_dir"))
+                if rpent.get("record_artifacts", False) and rpent.get("output_dir")
+                else None
+            ),
+            "max_infra_retries": 0,
+            "open_timeout_s": open_timeout_s,
+        }
+        if group_seed is not None:
+            open_kwargs["sim2real_group_seed"] = group_seed
+        open_kwargs = self._filter_supported_kwargs(
+            sim_client.open_session, open_kwargs
+        )
         try:
             return await sim_client.open_session(
                 endpoint,
                 task_payload,
-                cohort_id=getattr(self, "_generation_cohort_id", None),
-                max_episode_steps=max_episode_steps,
-                image_size=None if image_size is None else int(image_size),
-                max_actions_per_call=None if max_actions is None else int(max_actions),
-                max_parallel_read_calls=(
-                    None if max_parallel_read is None else int(max_parallel_read)
-                ),
-                reasoning=self._thinking_enabled,
-                include_jaw_mm=bool(rpent.get("include_jaw_mm", False)),
-                record_artifacts=bool(rpent.get("record_artifacts", False)),
-                output_dir=(
-                    str(rpent.get("output_dir"))
-                    if rpent.get("record_artifacts", False) and rpent.get("output_dir")
-                    else None
-                ),
-                max_infra_retries=0,
-                open_timeout_s=open_timeout_s,
+                **open_kwargs,
             )
         except SimPoolClientError as exc:
             raise RPentEpisodeError(
@@ -997,10 +1033,15 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
             open_started = time.monotonic()
             queue_s = open_started - started
             try:
+                sim2real_group_seed = self._current_sim2real_group_seed()
+                open_call_kwargs: dict[str, Any] = {"open_timeout_s": open_timeout_s}
+                if sim2real_group_seed is not None:
+                    open_call_kwargs["sim2real_group_seed"] = sim2real_group_seed
+                open_call_kwargs = self._filter_supported_kwargs(
+                    self._open_session, open_call_kwargs
+                )
                 opened, initial_images = await asyncio.wait_for(
-                    self._open_session(
-                        client, endpoint, task, open_timeout_s=open_timeout_s
-                    ),
+                    self._open_session(client, endpoint, task, **open_call_kwargs),
                     timeout=open_timeout_s,
                 )
             except asyncio.TimeoutError as exc:
