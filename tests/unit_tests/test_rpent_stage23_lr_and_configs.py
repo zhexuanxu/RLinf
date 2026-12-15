@@ -322,3 +322,169 @@ def test_real_megatron_cosine_scheduler_resume_from_step70_through_stage2_and_st
         assert lrs_by_step[150] > 1.5e-7
     finally:
         global_vars._GLOBAL_ARGS = saved_global_args
+
+
+def test_load_checkpoint_override_syncs_stale_param_group_min_lr_across_nested_optimizers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reproduce Stage 1 distrib_optim.pt restoring param_group['min_lr']=0.0 on resume and
+    verify MegatronModelManager.load_checkpoint rewrites min_lr/max_lr across nested
+    ChainedOptimizer / DistributedOptimizer / HybridDeviceOptimizer param_groups and
+    refreshes lr via step(increment=0)."""
+    from contextlib import nullcontext
+
+    from megatron.training import global_vars
+    from megatron.training.training import get_optimizer_param_scheduler
+
+    import rlinf.hybrid_engines.megatron.megatron_model_manager as mgr_mod
+
+    s2 = _compose_and_validate(
+        "train_qwen3.8_27b_rpent_async_grpo_stage2_7env_176gpu", monkeypatch
+    )
+    gbs_per_iter = 512
+    n_minibatches = int(s2.algorithm.n_minibatches)
+
+    class _FakeSubOpt:
+        def __init__(self, param_groups):
+            self.param_groups = param_groups
+
+    class _FakeHDO:
+        def __init__(self, param_groups, cpu_opts, gpu_opt):
+            self.param_groups = param_groups
+            self.cpu_optimizers = cpu_opts
+            self.gpu_optimizer = gpu_opt
+            self.sub_optimizers = [*cpu_opts, gpu_opt]
+            self.sync_pg_calls = 0
+
+        def _sync_hdo_param_groups_to_sub_optimizers(self):
+            self.sync_pg_calls += 1
+
+    class _FakeDistOpt:
+        def __init__(self, inner_hdo):
+            self.optimizer = inner_hdo
+            self.param_groups = inner_hdo.param_groups
+
+    class _FakeChainedOpt:
+        def __init__(self, dist_opt):
+            self.chained_optimizers = [dist_opt]
+            self.param_groups = dist_opt.param_groups
+
+    def _make_nested_opt_with_stale_stage1_groups():
+        # Stage 2 init starts with min_lr=1.5e-7, then checkpoint load overwrites
+        # param_group['min_lr']=0.0 from Stage 1's distrib_optim.pt.
+        p_main = torch.nn.Parameter(torch.zeros(4))
+        p_half = torch.nn.Parameter(torch.zeros(4))
+        hdo_pgs = [
+            {
+                "params": [p_main],
+                "lr": 1.0e-6,
+                "max_lr": 1.0e-6,
+                "min_lr": 1.5e-7,
+                "lr_mult": 1.0,
+                "wd_mult": 1.0,
+                "weight_decay": 0.0,
+            },
+            {
+                "params": [p_half],
+                "lr": 5.0e-7,
+                "max_lr": 5.0e-7,
+                "min_lr": 0.75e-7,
+                "lr_mult": 0.5,
+                "wd_mult": 1.0,
+                "weight_decay": 0.0,
+            },
+        ]
+        # Independent param_group dicts on CPU/GPU sub-optimizers (matching HDO layout)
+        cpu_pg = {"params": [p_main], "lr": 1.0e-6, "max_lr": 1.0e-6, "min_lr": 0.0, "lr_mult": 1.0}
+        gpu_pg = {"params": [p_half], "lr": 5.0e-7, "max_lr": 5.0e-7, "min_lr": 0.0, "lr_mult": 0.5}
+        cpu_opt = _FakeSubOpt([cpu_pg])
+        gpu_opt = _FakeSubOpt([gpu_pg])
+        hdo = _FakeHDO(hdo_pgs, [cpu_opt], gpu_opt)
+        dist_opt = _FakeDistOpt(hdo)
+        chained = _FakeChainedOpt(dist_opt)
+        return chained, hdo, cpu_opt, gpu_opt
+
+    saved_global_args = global_vars._GLOBAL_ARGS
+    try:
+        global_vars._GLOBAL_ARGS = None
+        args = set_megatron_args(s2.actor)
+        args.global_batch_size = gbs_per_iter
+        assert args.override_opt_param_scheduler is True
+
+        chained, hdo, cpu_opt, gpu_opt = _make_nested_opt_with_stale_stage1_groups()
+        sched = get_optimizer_param_scheduler(chained)
+
+        # 1) First confirm the exact Megatron leak without our fix:
+        #    restoring stale min_lr=0.0 into param_groups makes Step 71 drop to 5.879e-7.
+        def _simulate_megatron_ckpt_load(_model, opt, lr_sched, checkpointing_context=None):
+            del _model, checkpointing_context
+            # optimizer.load_state_dict restores Stage 1 distrib_optim.pt param_groups
+            for pg in opt.param_groups:
+                pg["min_lr"] = 0.0
+                pg["max_lr"] = 1.0e-6 * float(pg.get("lr_mult", 1.0))
+            lr_sched.load_state_dict(dict(STEP70_OPT_PARAM_SCHEDULER_SD))
+
+        _simulate_megatron_ckpt_load(None, chained, sched)
+        assert chained.param_groups[0]["min_lr"] == 0.0
+        # Leak check: Step 70 gives 0.5*(1+cos(140*pi/320))*1e-6 = 5.975e-7 instead of 6.579e-7
+        assert chained.param_groups[0]["lr"] == pytest.approx(
+            _expected_cosine_lr(70, min_lr=0.0), rel=1e-6
+        )
+
+        # 2) Now run real MegatronModelManager.load_checkpoint with our fix!
+        chained, hdo, cpu_opt, gpu_opt = _make_nested_opt_with_stale_stage1_groups()
+        sched = get_optimizer_param_scheduler(chained)
+
+        mgr = mgr_mod.MegatronModelManager.__new__(mgr_mod.MegatronModelManager)
+        mgr.model = []
+        mgr.optimizer = chained
+        mgr.lr_scheduler = sched
+        mgr.checkpoint_context = {}
+        mgr.mbridge = False
+        mgr.ensure_onloaded_and_then_offload = lambda: nullcontext()
+        mgr._preserve_hdo_params_around_dummy_step = lambda: nullcontext()
+        mgr._resync_optimizer_and_model_params_after_load = lambda: None
+
+        monkeypatch.setattr(mgr_mod, "get_args", lambda: args)
+        monkeypatch.setattr(mgr_mod, "load_checkpoint", _simulate_megatron_ckpt_load)
+
+        mgr.load_checkpoint("/fake/global_step_70/actor")
+
+        # Verify min_lr/max_lr rewritten across ALL nested optimizers respecting lr_mult
+        assert chained.param_groups[0]["min_lr"] == pytest.approx(1.5e-7, rel=1e-12)
+        assert chained.param_groups[0]["max_lr"] == pytest.approx(1.0e-6, rel=1e-12)
+        assert chained.param_groups[1]["min_lr"] == pytest.approx(0.75e-7, rel=1e-12)
+        assert chained.param_groups[1]["max_lr"] == pytest.approx(5.0e-7, rel=1e-12)
+        assert cpu_opt.param_groups[0]["min_lr"] == pytest.approx(1.5e-7, rel=1e-12)
+        assert gpu_opt.param_groups[0]["min_lr"] == pytest.approx(0.75e-7, rel=1e-12)
+        assert hdo.sync_pg_calls == 1
+
+        # Verify exact cosine LRs at Step 70, 71, 130, 150 (NOT leaked min_lr=0.0!)
+        assert chained.param_groups[0]["lr"] == pytest.approx(6.579134e-7, rel=1e-4)
+        assert chained.param_groups[1]["lr"] == pytest.approx(6.579134e-7 * 0.5, rel=1e-4)
+
+        lrs = {70: chained.param_groups[0]["lr"]}
+        for rl_step in range(71, 151):
+            for _ in range(n_minibatches):
+                sched.step(increment=gbs_per_iter)
+            lrs[rl_step] = chained.param_groups[0]["lr"]
+
+        assert lrs[71] == pytest.approx(6.497e-7, rel=1e-3)
+        assert lrs[71] == pytest.approx(_expected_cosine_lr(71), rel=1e-6)
+        assert lrs[78] == pytest.approx(5.917e-7, rel=1e-3)
+        assert lrs[130] == pytest.approx(2.216254e-7, rel=1e-4)
+        assert lrs[150] == pytest.approx(1.581663e-7, rel=1e-4)
+
+        # 3) When override_opt_param_scheduler=False, checkpoint param_groups must remain untouched
+        args.override_opt_param_scheduler = False
+        chained2, hdo2, _, _ = _make_nested_opt_with_stale_stage1_groups()
+        sched2 = get_optimizer_param_scheduler(chained2)
+        sched2.override_opt_param_scheduler = False
+        sched2.use_checkpoint_opt_param_scheduler = True
+        mgr.optimizer = chained2
+        mgr.lr_scheduler = sched2
+        mgr.load_checkpoint("/fake/global_step_70/actor")
+        assert chained2.param_groups[0]["min_lr"] == 0.0
+        assert hdo2.sync_pg_calls == 0
+    finally:
+        global_vars._GLOBAL_ARGS = saved_global_args

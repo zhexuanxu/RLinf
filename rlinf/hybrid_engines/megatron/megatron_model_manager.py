@@ -928,6 +928,69 @@ class MegatronModelManager:
         """Backward-compatible alias for ``_resync_optimizer_and_model_params_after_load``."""
         self._resync_optimizer_and_model_params_after_load()
 
+    def _sync_overridden_lr_scheduler_param_groups(self) -> None:
+        """Propagate overridden scheduler min_lr/max_lr into optimizer param_groups.
+
+        Megatron's ``get_megatron_optimizer`` stores ``min_lr`` and ``max_lr`` on each
+        ``param_group``, and ``optimizer.load_state_dict`` restores the checkpoint's old
+        values (e.g. Stage 1's ``min_lr=0.0``) even when ``override_opt_param_scheduler``
+        is enabled. Because ``OptimizerParamScheduler.get_lr`` prefers
+        ``param_group.get('min_lr', self.min_lr)``, those stale per-group fields silently
+        override the new scheduler config unless explicitly rewritten and stepped.
+        """
+        optimizer = getattr(self, "optimizer", None)
+        lr_scheduler = getattr(self, "lr_scheduler", None)
+        if optimizer is None or lr_scheduler is None:
+            return
+
+        sched_min_lr = float(lr_scheduler.min_lr)
+        sched_max_lr = float(lr_scheduler.max_lr)
+
+        visited_opts: set[int] = set()
+        visited_pgs: set[int] = set()
+        all_opts: list = []
+        queue: list = [optimizer]
+        while queue:
+            opt = queue.pop(0)
+            if opt is None or id(opt) in visited_opts:
+                continue
+            visited_opts.add(id(opt))
+            all_opts.append(opt)
+            for pg in getattr(opt, "param_groups", None) or ():
+                if not isinstance(pg, dict) or id(pg) in visited_pgs:
+                    continue
+                visited_pgs.add(id(pg))
+                lr_mult = float(pg.get("lr_mult", 1.0))
+                if "min_lr" in pg:
+                    pg["min_lr"] = sched_min_lr * lr_mult
+                if "max_lr" in pg:
+                    pg["max_lr"] = sched_max_lr * lr_mult
+
+            chained = getattr(opt, "chained_optimizers", None)
+            if chained:
+                queue.extend(chained)
+            inner = getattr(opt, "optimizer", None)
+            if inner is not None and inner is not opt:
+                queue.append(inner)
+            sub_opts = getattr(opt, "sub_optimizers", None)
+            if sub_opts:
+                queue.extend(sub_opts)
+            cpu_opts = getattr(opt, "cpu_optimizers", None)
+            if cpu_opts:
+                queue.extend(cpu_opts)
+            gpu_opt = getattr(opt, "gpu_optimizer", None)
+            if gpu_opt is not None:
+                queue.append(gpu_opt)
+
+        lr_scheduler.step(increment=0)
+
+        for opt in all_opts:
+            sync_pg_fn = getattr(
+                opt, "_sync_hdo_param_groups_to_sub_optimizers", None
+            )
+            if callable(sync_pg_fn):
+                sync_pg_fn()
+
     def load_checkpoint(self, load_path):
         with self.ensure_onloaded_and_then_offload():
             args = get_args()
@@ -954,6 +1017,12 @@ class MegatronModelManager:
                     args, "no_load_optim", False
                 ):
                     self._resync_optimizer_and_model_params_after_load()
+                if (
+                    getattr(args, "override_opt_param_scheduler", False)
+                    and self.optimizer is not None
+                    and self.lr_scheduler is not None
+                ):
+                    self._sync_overridden_lr_scheduler_param_groups()
             finally:
                 torch.load = original_torch_load
 
