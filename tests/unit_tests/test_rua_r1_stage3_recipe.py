@@ -108,6 +108,96 @@ def test_rua_r1_stage3_128gpu_config_preserves_harness_v2_rl_recipe() -> None:
     assert cfg.rollout_buffer.difficulty_sampler.mastered_weight == pytest.approx(0.15)
 
 
+def test_rua_r1_stage2_128gpu_config_preserves_old_stage2_recipe_and_quotas() -> None:
+    import math
+
+    with initialize_config_dir(version_base=None, config_dir=str(CONFIG_DIR)):
+        cfg = compose(
+            config_name="train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu"
+        )
+        old_s2 = compose(
+            config_name="train_qwen3.8_27b_rpent_async_grpo_stage2_7env_80gpu"
+        )
+
+    assert cfg.cluster.num_nodes == 16
+    assert cfg.cluster.component_placement.actor == "0-127"
+    assert cfg.cluster.component_placement.rollout == "0-127"
+    assert cfg.rollout.tensor_parallel_size == 4
+    assert cfg.rollout.router.max_idle_secs == 3600
+    assert cfg.session_server.enable is True
+
+    assert (
+        cfg.runner.experiment_name
+        == "rpent-qwen3.8-27b-async-grpo-stage2-7env-rua-r1-128gpu-step200"
+    )
+    assert cfg.runner.max_steps == 200
+    assert cfg.runner.save_interval == 10
+
+    # 100% identical recipe & hyperparameters to old Stage 2
+    assert cfg.actor.optim.lr == pytest.approx(1.0e-6)
+    assert cfg.actor.lr_sched.lr_decay_style == "constant"
+    assert cfg.actor.lr_sched.max_lr == pytest.approx(1.0e-6)
+    assert cfg.actor.lr_sched.lr_decay_iters == 500
+    assert cfg.agentloop.max_output_retries == 1
+    assert cfg.agentloop.protocol_penalty is None
+    assert cfg.agentloop.length_penalty_soft_tokens == 3072
+    assert cfg.agentloop.length_penalty_max_tokens == 8192
+    assert cfg.agentloop.length_penalty_coef == pytest.approx(0.15)
+    assert cfg.agentloop.history_compaction.keep_messages == 6
+    assert cfg.agentloop.history_compaction.keep_recent_images == 2
+    assert cfg.agentloop.history_compaction.keep_recent_thinking == 2
+    assert cfg.tools.rpent.max_parallel_read_calls == 1
+    assert cfg.rollout_buffer.difficulty_sampler.enabled is True
+    assert cfg.rollout_buffer.difficulty_sampler.mastered_weight == pytest.approx(0.15)
+
+    # 100% identical dataset paths to old Stage 2 (including full seeds 0..49 libero train + libero_10, robopaint stage1+stage2)
+    assert set(cfg.env.rpent.keys()) == set(old_s2.env.rpent.keys())
+    for env_name in old_s2.env.rpent.keys():
+        assert cfg.env.rpent[env_name].train_data_paths == old_s2.env.rpent[env_name].train_data_paths
+
+    # Active-episode refill mode: max_inflight_groups & max_inflight_per_task must NOT be set
+    assert cfg.rollout_buffer.get("max_inflight_groups") is None
+    assert cfg.rollout_buffer.get("max_inflight_per_task") is None
+
+    assert cfg.data.rollout_batch_size == 128
+    assert cfg.data.sampling_batch_size == 172
+    assert cfg.rollout_buffer.max_buffered_groups == 640
+    assert cfg.rollout_buffer.max_ready_buffer_factor == pytest.approx(1.3)
+
+    expected_quotas = {
+        "robotwin": (20, 47, 160, 352, 132, 384),
+        "libero": (20, 43, 160, 384, 132, 480),
+        "robolab": (10, 34, 80, 192, 86, 210),
+        "maniskill": (4, 10, 32, 128, 40, 288),
+        "robopaint": (4, 8, 32, 80, 30, 216),
+        "metaworld": (6, 12, 48, 112, 40, 192),
+        "robodojo": (2, 14, 16, 128, 46, 160),
+    }
+    tot_sampling_eps = 0
+    tot_min = 0
+    tot_max = 0
+    tot_buf = 0
+    for env_name, (mn, mx, r_ep, s_ep, mbuf, phys_w) in expected_quotas.items():
+        assert cfg.rollout_buffer.min_groups_per_task[env_name] == mn
+        assert cfg.rollout_buffer.max_groups_per_task[env_name] == mx
+        assert cfg.env.rpent[env_name].rollout_episodes == r_ep == mn * 8
+        assert cfg.env.rpent[env_name].sampling_episodes == s_ep
+        assert s_ep <= phys_w - 18
+        inf_g = s_ep // 8
+        assert cfg.rollout_buffer.max_buffered_per_task[env_name] == mbuf
+        assert mbuf >= math.ceil(1.5 * inf_g) + math.ceil(1.3 * mx)
+        tot_sampling_eps += s_ep
+        tot_min += mn
+        tot_max += mx
+        tot_buf += mbuf
+
+    assert tot_sampling_eps == 1376
+    assert tot_sampling_eps // 8 == cfg.data.sampling_batch_size == 172
+    assert tot_min == 66 <= 128
+    assert tot_max == 168 >= 128
+    assert tot_buf == 506 <= 640
+
+
 def test_rua_r1_reward_disables_protocol_penalty_fallback_and_allows_planner_completed() -> None:
     assert "planner_completed" in _NORMAL_BUDGET_REASONS
 
