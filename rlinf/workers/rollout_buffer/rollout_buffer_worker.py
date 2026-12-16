@@ -14,6 +14,7 @@
 
 import asyncio
 import dataclasses
+import math
 import os
 import time
 from typing import Any, Optional
@@ -29,6 +30,7 @@ from rlinf.data.schema.reasoning_results import (
     DiscardedGroup,
     GroupDelivery,
     GroupMetadata,
+    TrajectoryFinished,
 )
 from rlinf.scheduler import Channel, Worker
 from rlinf.utils.down_sampling import rewards_all_equal
@@ -38,6 +40,27 @@ from rlinf.workers.rollout_buffer.difficulty_sampler import (
     DifficultySamplerConfig,
     HierarchicalDifficultySampler,
 )
+
+_ROBOPAINT_PASS_THRESHOLD = 0.5
+
+
+def _sampler_outcome_rewards(
+    task_name: Optional[str],
+    rewards: Optional[list[float]],
+    *,
+    is_single_robopaint: bool = False,
+) -> Optional[list[float]]:
+    """Convert raw task rewards into DifficultyAwareSampler outcome signals."""
+    if rewards is None:
+        return None
+    if task_name == "robopaint" or (
+        is_single_robopaint and task_name in (None, "rpent")
+    ):
+        return [
+            1.0 if (r is not None and float(r) >= _ROBOPAINT_PASS_THRESHOLD) else 0.0
+            for r in rewards
+        ]
+    return rewards
 
 
 def _with_sample_idx(raw_item: Any, idx: int) -> Any:
@@ -60,30 +83,32 @@ class RolloutBuffer:
     method here needs locking. The admission unit is one query group (one
     prompt); `rollout_batch_size` groups form one training batch.
 
-    Admission is by capacity, in two conditions: the number of in-flight
-    groups (issued minus finished, tracked per task) stays below
-    `max_inflight_groups`, and the number of in-flight plus buffered
-    groups below `max_buffered_groups`. In-flight groups are counted
-    because they enter the buffer on completion, so the buffer size never
-    exceeds that limit. The issued count is incremented before the
-    prompt is awaited onto the dataloader channel, so a prompt holds its
-    slot from the moment it is issued; a result, a discard record, or a
-    release to the actor returns capacity and wakes admission.
-
-    Every group belongs to exactly one task (see `task_name`), and the
-    per-group state is keyed by task name first. Only one task exists
-    today; a release still takes the oldest buffered groups across all
-    tasks, and per-task quotas or per-task batches are left for when a
-    second task arrives.
+    Each issued group reserves a buffer slot until release or discard.
+    Episode slots return individually as trajectories finish. An explicit
+    group concurrency limit also bounds the number of unfinished groups.
     """
 
     def __init__(self, cfg: DictConfig, train_dataset: Dataset):
         self.rollout_batch_size = cfg.data.rollout_batch_size
-        self.max_inflight_groups = cfg.rollout_buffer.max_inflight_groups
+        self.group_size = int(cfg.algorithm.get("group_size", 1))
+        self.max_inflight_groups = cfg.rollout_buffer.get("max_inflight_groups")
         self.max_buffered_groups = cfg.rollout_buffer.max_buffered_groups
+        raw_max_ep = cfg.rollout_buffer.get("max_inflight_episodes", None)
+        self.max_inflight_episodes: Optional[int] = (
+            None if raw_max_ep is None else int(raw_max_ep)
+        )
+        if (
+            self.max_inflight_episodes is not None
+            and self.max_inflight_episodes < self.group_size
+        ):
+            raise ValueError(
+                f"rollout_buffer.max_inflight_episodes ({self.max_inflight_episodes}) "
+                f"must be >= algorithm.group_size ({self.group_size})"
+            )
         self.min_groups_per_task: dict[str, int] = {}
         self.max_groups_per_task: dict[str, int] = {}
         self.max_inflight_per_task: dict[str, int] = {}
+        self.max_inflight_episodes_per_task: dict[str, int] = {}
         self.max_buffered_per_task: dict[str, int] = {}
         self.task_names_order: list[str] = []
         self._init_task_quotas(cfg)
@@ -95,6 +120,12 @@ class RolloutBuffer:
         self.task_samplers: dict[str, HierarchicalDifficultySampler] = {}
         self.single_dataset: Optional[Dataset] = None
         self.single_sampler: Optional[HierarchicalDifficultySampler] = None
+        rpent_envs_cfg = OmegaConf.select(cfg, "env.rpent", default=None)
+        self._is_single_robopaint = bool(
+            rpent_envs_cfg
+            and hasattr(rpent_envs_cfg, "keys")
+            and list(rpent_envs_cfg.keys()) == ["robopaint"]
+        ) or str(OmegaConf.select(cfg, "tools.rpent.environment", default="")) == "robopaint"
         # Equal-reward surplus throttle threshold per task per step: prevents a
         # floor-0 hard env or mastered fast env from spinning indefinitely or
         # tripping max_dropped_groups_per_step.
@@ -104,6 +135,25 @@ class RolloutBuffer:
             if raw_eq_limit is not None
             else max(64, 4 * self.rollout_batch_size)
         )
+        raw_ready_factor = cfg.rollout_buffer.get("max_ready_buffer_factor", 1.3)
+        if raw_ready_factor is None:
+            raw_ready_factor = 1.3
+        if isinstance(raw_ready_factor, bool) or not isinstance(
+            raw_ready_factor, (int, float)
+        ):
+            raise ValueError(
+                "rollout_buffer.max_ready_buffer_factor must be a finite number >= 1.0, "
+                f"got {raw_ready_factor!r}"
+            )
+        self.max_ready_buffer_factor: float = float(raw_ready_factor)
+        if (
+            not math.isfinite(self.max_ready_buffer_factor)
+            or self.max_ready_buffer_factor < 1.0
+        ):
+            raise ValueError(
+                "rollout_buffer.max_ready_buffer_factor must be >= 1.0, "
+                f"got {self.max_ready_buffer_factor!r}"
+            )
         # Per-task state, keyed by task name; a task's dict is created at
         # its first issued group (or pre-initialized for required quota tasks).
         self.tasks: dict[str, dict[str, Any]] = {}
@@ -117,11 +167,23 @@ class RolloutBuffer:
         # size, in-flight count) are read live when it is called.
         self._step_issued_groups = 0
         self._step_received_groups = 0
+        self._step_received_by_task: dict[str, int] = {}
         self._step_dropped_groups = 0
         self._step_dropped_by_reason: dict[str, int] = {}
+        self._step_equal_positive_drops = 0
+        self._step_equal_zero_drops = 0
+        self._step_equal_positive_by_task: dict[str, int] = {}
+        self._step_equal_zero_by_task: dict[str, int] = {}
+        self._step_ipw_numer = 0.0
+        self._step_ipw_denom = 0.0
+        self._step_ipw_task_numer: dict[str, float] = {}
+        self._step_ipw_task_denom: dict[str, float] = {}
+        self._step_ipw_paint_pass_numer = 0.0
+        self._step_ipw_paint_pass_denom = 0.0
         self._step_admission_wait: dict[str, float] = {
             "buffer_full": 0.0,
             "inflight_limit": 0.0,
+            "episode_limit": 0.0,
         }
         # The wait currently in progress (start time and block reason),
         # None while admission is not suspended. get_step_metrics charges
@@ -150,11 +212,20 @@ class RolloutBuffer:
         self._rr_cursor = 0
         self.task_dataloaders: dict[str, StatefulDataLoader] = {}
         self._build_dataloader(cfg, train_dataset)
+        if self.max_inflight_groups is None and (
+            not self.task_dataloaders
+            or self.task_dataloaders.keys()
+            != self.max_inflight_episodes_per_task.keys()
+        ):
+            raise ValueError(
+                "Episode admission requires a dataset and budget per task."
+            )
 
     def _init_task_quotas(self, cfg: DictConfig) -> None:
         raw_min = cfg.rollout_buffer.get("min_groups_per_task", None)
         raw_max_grp = cfg.rollout_buffer.get("max_groups_per_task", None)
         raw_max_inf = cfg.rollout_buffer.get("max_inflight_per_task", None)
+        raw_max_inf_ep = cfg.rollout_buffer.get("max_inflight_episodes_per_task", None)
         raw_max_buf = cfg.rollout_buffer.get("max_buffered_per_task", None)
         if raw_min is not None:
             raw_min = OmegaConf.to_container(raw_min, resolve=True)
@@ -167,6 +238,17 @@ class RolloutBuffer:
             self.max_inflight_per_task = {
                 str(k): int(v) for k, v in raw_max_inf.items()
             }
+        if raw_max_inf_ep is not None:
+            raw_max_inf_ep = OmegaConf.to_container(raw_max_inf_ep, resolve=True)
+            self.max_inflight_episodes_per_task = {
+                str(k): int(v) for k, v in raw_max_inf_ep.items()
+            }
+            for task_k, ep_cap in self.max_inflight_episodes_per_task.items():
+                if ep_cap < self.group_size:
+                    raise ValueError(
+                        f"rollout_buffer.max_inflight_episodes_per_task[{task_k!r}]="
+                        f"{ep_cap} must be >= algorithm.group_size ({self.group_size})"
+                    )
         if raw_max_buf is not None:
             raw_max_buf = OmegaConf.to_container(raw_max_buf, resolve=True)
             self.max_buffered_per_task = {
@@ -191,7 +273,13 @@ class RolloutBuffer:
                     "rollout_buffer.min_groups_per_task keys must match env.rpent "
                     f"(missing={missing}, extra={extra})."
                 )
-            if not self.max_inflight_per_task:
+            if self.max_inflight_groups is None and not self.max_inflight_per_task:
+                for name, spec in sims.items():
+                    slots = spec.sampling_groups * self.group_size
+                    self.max_inflight_episodes_per_task[name] = min(
+                        slots, self.max_inflight_episodes_per_task.get(name, slots)
+                    )
+            elif not self.max_inflight_per_task:
                 self.max_inflight_per_task = {
                     name: spec.sampling_groups for name, spec in sims.items()
                 }
@@ -205,6 +293,10 @@ class RolloutBuffer:
             for label, mapping in (
                 ("max_groups_per_task", self.max_groups_per_task),
                 ("max_buffered_per_task", self.max_buffered_per_task),
+                (
+                    "max_inflight_episodes_per_task",
+                    self.max_inflight_episodes_per_task,
+                ),
             ):
                 extra = sorted(set(mapping.keys()) - sim_names)
                 if extra:
@@ -230,6 +322,13 @@ class RolloutBuffer:
             if cap < floor:
                 raise ValueError(
                     f"rollout_buffer.max_groups_per_task[{task_name!r}]={cap} "
+                    f"must be >= min_groups_per_task[{task_name!r}]={floor}"
+                )
+        for task_name, buf_cap in self.max_buffered_per_task.items():
+            floor = self.min_groups_per_task.get(task_name, 0)
+            if buf_cap < floor:
+                raise ValueError(
+                    f"rollout_buffer.max_buffered_per_task[{task_name!r}]={buf_cap} "
                     f"must be >= min_groups_per_task[{task_name!r}]={floor}"
                 )
         if self.max_groups_per_task and len(self.max_groups_per_task) == len(
@@ -290,12 +389,18 @@ class RolloutBuffer:
                 # issue time so a discard can count how often its prompt
                 # was dropped.
                 "group_sample_indices": {},
+                # Issue-time subtask sampling weight w_g > 0 for IPW debiasing.
+                "group_issue_weights": {},
                 # Dataset sample indices dropped twice or more so far.
                 "repeatedly_dropped_samples": set(),
                 # Drop counts per dataset sample index (kept while > 0).
                 "sample_drop_counts": {},
                 # Drops since the last release, by reason.
                 "drops_since_release": {},
+                # Active (not-yet-finished) trajectories across in-flight groups.
+                "active_episodes": 0,
+                # Finished traj indexes per in-flight group_id for idempotent release.
+                "finished_trajs": {},
             },
         )
 
@@ -387,21 +492,19 @@ class RolloutBuffer:
         """The smallest version any rollout instance has loaded."""
         return self._min_loaded_version() if self.loaded_versions else None
 
-    def _inflight_group_limit(self) -> int:
-        """In-flight groups the rollout capacity allows right now.
-
-        Returns the configured `max_inflight_groups` unchanged; a future
-        per-task generate-occupancy estimate would adjust this per task,
-        which is why admission and metrics both read it through here.
-        """
-        return self.max_inflight_groups
-
     def inflight_groups(self) -> int:
         """Issued groups whose results have not come back yet."""
         return sum(
             task["num_issued_groups"] - task["num_finished_groups"]
             for task in self.tasks.values()
         )
+
+    def active_episodes(self) -> int:
+        """Unfinished trajectories across all currently in-flight groups."""
+        return sum(task.get("active_episodes", 0) for task in self.tasks.values())
+
+    def _task_active_episodes(self, task_name: Optional[str]) -> int:
+        return self._task(task_name).get("active_episodes", 0)
 
     def _buffered_groups(self) -> int:
         return sum(len(task["buffer"]) for task in self.tasks.values())
@@ -416,8 +519,16 @@ class RolloutBuffer:
         `buffer_full` means the buffer would be full once every in-flight
         group finishes.
         """
-        if self.inflight_groups() >= self._inflight_group_limit():
+        if (
+            self.max_inflight_groups is not None
+            and self.inflight_groups() >= self.max_inflight_groups
+        ):
             return "inflight_limit"
+        if (
+            self.max_inflight_episodes is not None
+            and self.active_episodes() + self.group_size > self.max_inflight_episodes
+        ):
+            return "episode_limit"
         if self.inflight_groups() + self._buffered_groups() >= (
             self.max_buffered_groups
         ):
@@ -459,13 +570,95 @@ class RolloutBuffer:
         self.next_group_id += 1
         task = self._task(task_name)
         task["num_issued_groups"] += 1
+        task["active_episodes"] += self.group_size
+        task["finished_trajs"][group_id] = set()
         self.group_tasks[group_id] = task_name
         self._step_issued_groups += 1
         task["group_sample_indices"][group_id] = sample_idx
+        task_samplers = getattr(self, "task_samplers", {}) or {}
+        sampler = (
+            task_samplers.get(task_name)
+            if task_name in task_samplers
+            else getattr(self, "single_sampler", None)
+        )
+        w_g = sampler.sample_weight(sample_idx) if sampler is not None else 1.0
+        task.setdefault("group_issue_weights", {})[group_id] = w_g
         issue_version = self._min_loaded_version() if self.loaded_versions else None
         if issue_version is not None:
             task["issue_versions"][group_id] = issue_version
         return group_id, issue_version
+
+    def record_trajectory_finished(self, group_id: int, traj_index: int) -> bool:
+        """Release one active-episode slot for a finished trajectory.
+
+        Idempotent across duplicate notifications and safe if the group has
+        already completed or been discarded. Wakes admission when a slot frees.
+        """
+        if group_id not in self.group_tasks:
+            return False
+        task = self._task(self.group_tasks[group_id])
+        done_set = task["finished_trajs"].get(group_id)
+        if (
+            done_set is None
+            or traj_index in done_set
+            or len(done_set) >= self.group_size
+        ):
+            return False
+        done_set.add(traj_index)
+        task["active_episodes"] = max(0, task["active_episodes"] - 1)
+        self._admission_event.set()
+        return True
+
+    def _release_group_active_episodes(
+        self, task: dict[str, Any], group_id: int
+    ) -> None:
+        """Release all remaining active-episode slots owned by ``group_id``."""
+        done_set = task["finished_trajs"].pop(group_id, None)
+        remaining = self.group_size - (len(done_set) if done_set is not None else 0)
+        if remaining > 0:
+            task["active_episodes"] = max(0, task["active_episodes"] - remaining)
+
+    def _record_ipw_outcome(
+        self,
+        task_name: Optional[str],
+        raw_rewards: Optional[list[float]],
+        weight: float,
+    ) -> None:
+        """Accumulate self-normalized Horvitz-Thompson IPW task reward for this step."""
+        if not raw_rewards:
+            return
+        vals = [float(r) for r in raw_rewards if r is not None]
+        if not vals:
+            return
+        w_g = float(weight) if weight and float(weight) > 1e-8 else 1.0
+        inv_w = 1.0 / w_g
+        mean_r = sum(vals) / len(vals)
+        self._step_ipw_numer = getattr(self, "_step_ipw_numer", 0.0) + mean_r * inv_w
+        self._step_ipw_denom = getattr(self, "_step_ipw_denom", 0.0) + inv_w
+        if task_name is not None:
+            t_num = getattr(self, "_step_ipw_task_numer", None)
+            if t_num is None:
+                t_num = {}
+                self._step_ipw_task_numer = t_num
+            t_den = getattr(self, "_step_ipw_task_denom", None)
+            if t_den is None:
+                t_den = {}
+                self._step_ipw_task_denom = t_den
+            t_num[task_name] = t_num.get(task_name, 0.0) + mean_r * inv_w
+            t_den[task_name] = t_den.get(task_name, 0.0) + inv_w
+        is_paint = task_name == "robopaint" or (
+            getattr(self, "_is_single_robopaint", False)
+            and task_name in (None, "rpent")
+        )
+        if is_paint:
+            pass_vals = [1.0 if v >= _ROBOPAINT_PASS_THRESHOLD else 0.0 for v in vals]
+            mean_pass = sum(pass_vals) / len(pass_vals)
+            self._step_ipw_paint_pass_numer = (
+                getattr(self, "_step_ipw_paint_pass_numer", 0.0) + mean_pass * inv_w
+            )
+            self._step_ipw_paint_pass_denom = (
+                getattr(self, "_step_ipw_paint_pass_denom", 0.0) + inv_w
+            )
 
     def _task_inflight(self, task_name: str) -> int:
         task = self._task(task_name)
@@ -478,8 +671,8 @@ class RolloutBuffer:
         """Choose the next eligible task for multi-task admission, or block reason.
 
         Guarantees deadlock-free floor satisfaction:
-        1. Respects global ``max_inflight_groups`` and ``max_buffered_groups``.
-        2. Respects per-task ``max_inflight_per_task`` caps when configured.
+        1. Checks the global buffer and any explicit concurrency limits.
+        2. Starts a group only if all its episodes fit in the task's budget.
         3. Reserves buffer capacity for tasks still below ``min_groups_per_task``
            so faster tasks cannot fill the buffer and starve slower tasks.
         4. Prioritizes tasks with remaining floor deficit; once all floors are
@@ -497,15 +690,32 @@ class RolloutBuffer:
         n = len(ordered)
         rotated = [ordered[(self._rr_cursor + i) % n] for i in range(n)]
 
-        floor_candidates: list[tuple[int, int, int, str]] = []
+        # Reserve space for missing floors, even if a small pool needs several
+        # waves. Legacy group limits also reserve that pool's full concurrency.
+        reserved = 0
+        for name, floor in self.min_groups_per_task.items():
+            missing = floor - self._task_buffered(name)
+            if missing > 0:
+                target = max(missing, self.max_inflight_per_task.get(name, 0))
+                reserved += max(0, target - self._task_inflight(name))
+
+        floor_candidates: list[tuple[int, int, int, int, str]] = []
         surplus_candidates: list[tuple[int, float, int, str]] = []
         blocked_by_buffer = False
+        blocked_by_episodes = False
 
         for rr_idx, task_name in enumerate(rotated):
             inf = self._task_inflight(task_name)
             buf = self._task_buffered(task_name)
             cap = self.max_inflight_per_task.get(task_name)
             if cap is not None and inf >= cap:
+                continue
+            ep_cap = self.max_inflight_episodes_per_task.get(task_name)
+            if (
+                ep_cap is not None
+                and self._task_active_episodes(task_name) + self.group_size > ep_cap
+            ):
+                blocked_by_episodes = True
                 continue
 
             req = self.min_groups_per_task.get(task_name, 0)
@@ -520,15 +730,18 @@ class RolloutBuffer:
                 floor_candidates.append((0, -deficit, total_t, rr_idx, task_name))
                 continue
 
-            # Tier 1: once all tasks have covered their minimum floor (total_t >= req),
-            # prioritize slow tasks still missing buffered floor (buf < req) up to their
-            # inflight cap so they do not suffer Floor-Pinning concurrency collapse while
-            # faster tasks saturate max_buffered_groups.
-            if buf < req and cap is not None and inf < cap:
+            # Legacy pools may use their reserved group slots. Episode refills
+            # beyond the floor must leave room for other pools' missing groups.
+            if buf < req and (
+                cap is not None or (ep_cap is not None and free_buf > reserved)
+            ):
                 remaining_floor = req - buf
                 floor_candidates.append(
                     (1, total_t, -remaining_floor, rr_idx, task_name)
                 )
+                continue
+            if free_buf <= reserved:
+                blocked_by_buffer = True
                 continue
 
             # Throttle surplus admission for tasks spinning heavily on equal_reward
@@ -539,33 +752,20 @@ class RolloutBuffer:
             if eq_drops >= self.max_equal_reward_drops_per_step:
                 continue
 
-            # Also respect per-task batch cap in surplus admission: if a task
-            # already has >= max_groups_per_task buffered, avoid filling the
-            # remaining global buffer with excess groups that cannot be released.
+            # Fast-pool stockpiling brake: stop admitting new work for a task once
+            # its completed ready buffer reaches ceil(max_groups_per_task * factor)
+            # so fast pools cannot hoard stale groups while slow pools finish.
             max_grp = self.max_groups_per_task.get(task_name)
-            if max_grp is not None and total_t >= max_grp + (cap or 0):
+            if max_grp is not None and buf >= math.ceil(
+                round(max_grp * self.max_ready_buffer_factor, 9)
+            ):
                 blocked_by_buffer = True
                 continue
 
-            # Reserve enough buffer slots for every other task with buf < floor
-            # to keep its full in-flight concurrency (up to max(req, cap)) active.
-            reserved_others = 0
-            for other in ordered:
-                if other == task_name:
-                    continue
-                other_req = self.min_groups_per_task.get(other, 0)
-                other_buf = self._task_buffered(other)
-                other_inf = self._task_inflight(other)
-                other_total = other_buf + other_inf
-                if other_buf < other_req:
-                    other_cap = self.max_inflight_per_task.get(other, 0)
-                    target_reserve = max(other_req, other_buf + other_cap)
-                    reserved_others += max(0, target_reserve - other_total)
-            if free_buf <= reserved_others:
-                blocked_by_buffer = True
-                continue
-
-            load_ratio = inf / max(cap, 1) if cap is not None else float(inf)
+            if cap is None and ep_cap is not None:
+                load_ratio = self._task_active_episodes(task_name) / ep_cap
+            else:
+                load_ratio = inf / max(cap, 1) if cap is not None else float(inf)
             surplus_candidates.append((total_t, load_ratio, rr_idx, task_name))
 
         if floor_candidates:
@@ -578,6 +778,8 @@ class RolloutBuffer:
             chosen = surplus_candidates[0][-1]
             self._rr_cursor = (ordered.index(chosen) + 1) % n
             return chosen, None
+        if blocked_by_episodes:
+            return None, "episode_limit"
         return None, ("buffer_full" if blocked_by_buffer else "inflight_limit")
 
     async def wait_for_next_admissible_task(self) -> str:
@@ -626,7 +828,21 @@ class RolloutBuffer:
         task["buffer"][group_id] = (metadata, result)
         task["arrival_order"][group_id] = self._arrival_seq
         task["num_finished_groups"] += 1
+        self._release_group_active_episodes(task, group_id)
         self._step_received_groups += 1
+        if task_name is not None:
+            rec_by_task = getattr(self, "_step_received_by_task", None)
+            if rec_by_task is None:
+                rec_by_task = {}
+                self._step_received_by_task = rec_by_task
+            rec_by_task[task_name] = rec_by_task.get(task_name, 0) + 1
+        issue_weight = task.get("group_issue_weights", {}).pop(group_id, 1.0)
+        raw_task_rewards = (
+            metadata.task_rewards
+            if metadata.task_rewards is not None
+            else metadata.rewards
+        )
+        self._record_ipw_outcome(task_name, raw_task_rewards, issue_weight)
         sample_idx = task["group_sample_indices"].get(group_id)
         if sample_idx is not None:
             sampler = (
@@ -635,10 +851,10 @@ class RolloutBuffer:
                 else self.single_sampler
             )
             if sampler is not None:
-                sampler_rewards = (
-                    metadata.task_rewards
-                    if metadata.task_rewards is not None
-                    else metadata.rewards
+                sampler_rewards = _sampler_outcome_rewards(
+                    task_name,
+                    raw_task_rewards,
+                    is_single_robopaint=self._is_single_robopaint,
                 )
                 sampler.record_outcome(sample_idx, sampler_rewards, self.release_step)
         self._admission_event.set()
@@ -680,7 +896,15 @@ class RolloutBuffer:
             task["arrival_order"].pop(group_id, None)
         else:
             task["num_finished_groups"] += 1
+            self._release_group_active_episodes(task, group_id)
             self._step_received_groups += 1
+            if task_name is not None:
+                rec_by_task = getattr(self, "_step_received_by_task", None)
+                if rec_by_task is None:
+                    rec_by_task = {}
+                    self._step_received_by_task = rec_by_task
+                rec_by_task[task_name] = rec_by_task.get(task_name, 0) + 1
+        issue_weight = task.get("group_issue_weights", {}).pop(group_id, 1.0)
         num_dropped = task["num_dropped_groups"]
         num_dropped[reason] = num_dropped.get(reason, 0) + 1
         drops = task["drops_since_release"]
@@ -689,6 +913,31 @@ class RolloutBuffer:
         self._step_dropped_by_reason[reason] = (
             self._step_dropped_by_reason.get(reason, 0) + 1
         )
+        if reason == "equal_reward":
+            vals = [float(r) for r in rewards if r is not None] if rewards else []
+            mean_r = (sum(vals) / len(vals)) if vals else 0.0
+            if mean_r > 1e-6:
+                self._step_equal_positive_drops = (
+                    getattr(self, "_step_equal_positive_drops", 0) + 1
+                )
+                if task_name is not None:
+                    pos_by_t = getattr(self, "_step_equal_positive_by_task", None)
+                    if pos_by_t is None:
+                        pos_by_t = {}
+                        self._step_equal_positive_by_task = pos_by_t
+                    pos_by_t[task_name] = pos_by_t.get(task_name, 0) + 1
+            else:
+                self._step_equal_zero_drops = (
+                    getattr(self, "_step_equal_zero_drops", 0) + 1
+                )
+                if task_name is not None:
+                    zero_by_t = getattr(self, "_step_equal_zero_by_task", None)
+                    if zero_by_t is None:
+                        zero_by_t = {}
+                        self._step_equal_zero_by_task = zero_by_t
+                    zero_by_t[task_name] = zero_by_t.get(task_name, 0) + 1
+            if vals:
+                self._record_ipw_outcome(task_name, rewards, issue_weight)
         task["issue_versions"].pop(group_id, None)
         sample_idx = task["group_sample_indices"].pop(group_id, None)
         if sample_idx is not None:
@@ -704,7 +953,14 @@ class RolloutBuffer:
                     else self.single_sampler
                 )
                 if sampler is not None:
-                    sampler.record_outcome(sample_idx, rewards, self.release_step)
+                    sampler_rewards = _sampler_outcome_rewards(
+                        task_name,
+                        rewards,
+                        is_single_robopaint=self._is_single_robopaint,
+                    )
+                    sampler.record_outcome(
+                        sample_idx, sampler_rewards, self.release_step
+                    )
         self._admission_event.set()
         hard_dropped = sum(cnt for r, cnt in drops.items() if r != "equal_reward")
         if hard_dropped > max_dropped:
@@ -846,6 +1102,10 @@ class RolloutBuffer:
             self._ongoing_wait_start = now
         window = now - self._metrics_window_start
         received_groups = self._step_received_groups
+        eq_pos = getattr(self, "_step_equal_positive_drops", 0)
+        eq_zero = getattr(self, "_step_equal_zero_drops", 0)
+        ipw_num = getattr(self, "_step_ipw_numer", 0.0)
+        ipw_den = getattr(self, "_step_ipw_denom", 0.0)
         metrics = {
             "size": self._buffered_groups(),
             "issued_groups": self._step_issued_groups,
@@ -854,6 +1114,17 @@ class RolloutBuffer:
                 self._step_dropped_by_reason.get("equal_reward", 0) / received_groups
                 if received_groups
                 else 0.0
+            ),
+            "dropped_equal_positive": eq_pos,
+            "dropped_equal_zero": eq_zero,
+            "equal_positive_drop_rate": (
+                eq_pos / received_groups if received_groups else 0.0
+            ),
+            "equal_zero_drop_rate": (
+                eq_zero / received_groups if received_groups else 0.0
+            ),
+            "ipw_unbiased_task_reward": (
+                ipw_num / ipw_den if ipw_den > 0.0 else 0.0
             ),
             "rpent_failure_rate": (
                 sum(
@@ -867,23 +1138,35 @@ class RolloutBuffer:
             ),
             "dropped_groups": self._step_dropped_groups,
             "inflight_groups": self.inflight_groups(),
-            "inflight_group_limit": self._inflight_group_limit(),
+            "active_episodes": self.active_episodes(),
             "batch_issue_versions": self._step_batch_issue_versions,
             "batch_oldest_issue_version_ratio": self._step_batch_oldest_issue_version_ratio,
-            "admission_wait_buffer_full": (
-                self._step_admission_wait["buffer_full"] / window if window > 0 else 0.0
-            ),
-            "admission_wait_inflight_limit": (
-                self._step_admission_wait["inflight_limit"] / window
-                if window > 0
-                else 0.0
-            ),
             "repeatedly_dropped_prompts": sum(
                 len(task["repeatedly_dropped_samples"]) for task in self.tasks.values()
             ),
         }
+        for reason, seconds in self._step_admission_wait.items():
+            metrics[f"admission_wait_{reason}"] = (
+                seconds / window if window > 0 else 0.0
+            )
+        if self.max_inflight_groups is not None:
+            metrics["inflight_group_limit"] = self.max_inflight_groups
+        if getattr(self, "max_inflight_episodes", None) is not None:
+            metrics["max_inflight_episodes"] = self.max_inflight_episodes
         for reason, count in self._step_dropped_by_reason.items():
             metrics[f"dropped_{reason}"] = count
+        rec_by_t = getattr(self, "_step_received_by_task", {}) or {}
+        pos_by_t = getattr(self, "_step_equal_positive_by_task", {}) or {}
+        zero_by_t = getattr(self, "_step_equal_zero_by_task", {}) or {}
+        ipw_t_num = getattr(self, "_step_ipw_task_numer", {}) or {}
+        ipw_t_den = getattr(self, "_step_ipw_task_denom", {}) or {}
+        tracked_tasks = (
+            list(self.task_names_order)
+            if self.task_names_order
+            else sorted(
+                {k for k in (*rec_by_t.keys(), *ipw_t_den.keys()) if k is not None}
+            )
+        )
         if self.task_names_order:
             for task_name in self.task_names_order:
                 metrics[f"batch_task_count/{task_name}"] = (
@@ -891,15 +1174,52 @@ class RolloutBuffer:
                 )
                 metrics[f"size/{task_name}"] = self._task_buffered(task_name)
                 metrics[f"inflight/{task_name}"] = self._task_inflight(task_name)
+                metrics[f"active_episodes/{task_name}"] = self._task_active_episodes(
+                    task_name
+                )
+        for task_name in tracked_tasks:
+            t_rec = rec_by_t.get(task_name, 0)
+            t_pos = pos_by_t.get(task_name, 0)
+            t_zero = zero_by_t.get(task_name, 0)
+            metrics[f"dropped_equal_positive/{task_name}"] = t_pos
+            metrics[f"dropped_equal_zero/{task_name}"] = t_zero
+            metrics[f"equal_positive_drop_rate/{task_name}"] = (
+                t_pos / t_rec if t_rec else 0.0
+            )
+            metrics[f"equal_zero_drop_rate/{task_name}"] = (
+                t_zero / t_rec if t_rec else 0.0
+            )
+            td = ipw_t_den.get(task_name, 0.0)
+            metrics[f"ipw_unbiased_task_reward/{task_name}"] = (
+                ipw_t_num.get(task_name, 0.0) / td if td > 0.0 else 0.0
+            )
+        paint_den = getattr(self, "_step_ipw_paint_pass_denom", 0.0)
+        paint_num = getattr(self, "_step_ipw_paint_pass_numer", 0.0)
+        if "robopaint" in tracked_tasks:
+            metrics["ipw_unbiased_pass_rate/robopaint"] = (
+                paint_num / paint_den if paint_den > 0.0 else 0.0
+            )
+        elif getattr(self, "_is_single_robopaint", False):
+            paint_rate = paint_num / paint_den if paint_den > 0.0 else 0.0
+            metrics["ipw_unbiased_pass_rate"] = paint_rate
+            metrics["ipw_unbiased_pass_rate/robopaint"] = paint_rate
         self._step_issued_groups = 0
         self._step_received_groups = 0
+        self._step_received_by_task = {}
         self._step_dropped_groups = 0
         self._step_dropped_by_reason = {}
+        self._step_equal_positive_drops = 0
+        self._step_equal_zero_drops = 0
+        self._step_equal_positive_by_task = {}
+        self._step_equal_zero_by_task = {}
+        self._step_ipw_numer = 0.0
+        self._step_ipw_denom = 0.0
+        self._step_ipw_task_numer = {}
+        self._step_ipw_task_denom = {}
+        self._step_ipw_paint_pass_numer = 0.0
+        self._step_ipw_paint_pass_denom = 0.0
         self._step_batch_task_counts = {}
-        self._step_admission_wait = {
-            "buffer_full": 0.0,
-            "inflight_limit": 0.0,
-        }
+        self._step_admission_wait = dict.fromkeys(self._step_admission_wait, 0.0)
         self._step_batch_issue_versions = 0
         self._step_batch_oldest_issue_version_ratio = 0.0
         self._metrics_window_start = now
@@ -949,11 +1269,19 @@ class RolloutBufferWorker(Worker):
         self._data_iter = None
         self._task_data_iters: dict[str, Any] = {}
         self._rollout_channel: Optional[Channel] = None
+        self._channel_ready: Optional[asyncio.Event] = None
         # Payload channels behind the metadata this worker buffers, set by
         # run_continuously; payloads are released through these.
         self._payload_channels: list[Channel] = []
         self._pending_fetch: Optional[asyncio.Future] = None
         self._release_waiter: Optional[asyncio.Future] = None
+
+    def _get_channel_ready(self) -> asyncio.Event:
+        event = getattr(self, "_channel_ready", None)
+        if event is None:
+            event = asyncio.Event()
+            self._channel_ready = event
+        return event
 
     async def run_continuously(
         self,
@@ -977,6 +1305,7 @@ class RolloutBufferWorker(Worker):
         self._resident_task = asyncio.current_task()
         self._rollout_channel = rollout_channel
         self._payload_channels = list(payload_channels or [])
+        self._get_channel_ready().set()
         admission = asyncio.create_task(self._run_admission(dataloader_channel))
         receive = asyncio.create_task(
             self._run_receive(agent_output_channel, rollout_channel)
@@ -988,6 +1317,10 @@ class RolloutBufferWorker(Worker):
             return
         finally:
             self._resident_task = None
+            self._rollout_channel = None
+            channel_ready = getattr(self, "_channel_ready", None)
+            if channel_ready is not None:
+                channel_ready.clear()
             if self._release_waiter is not None and not self._release_waiter.done():
                 self._release_waiter.cancel()
             self._release_waiter = None
@@ -1125,6 +1458,11 @@ class RolloutBufferWorker(Worker):
         # dropped group returns its admission capacity and gets replaced.
         while True:
             result = await agent_output_channel.get(async_op=True).async_wait()
+            if isinstance(result, TrajectoryFinished):
+                self.buffer.record_trajectory_finished(
+                    result.group_id, result.traj_index
+                )
+                continue
             if isinstance(result, DiscardedGroup):
                 # The session server already released (or never wrote) the
                 # payload of a group it discarded, so this path must not.
@@ -1142,19 +1480,19 @@ class RolloutBufferWorker(Worker):
                 result = None
             else:
                 metadata = result.group_metadata()
-            if self.reject_equal_reward and rewards_all_equal(metadata.rewards):
+            equal_check_rewards = (
+                metadata.task_rewards
+                if metadata.task_rewards is not None
+                else metadata.rewards
+            )
+            if self.reject_equal_reward and rewards_all_equal(equal_check_rewards):
                 await self._release_payload(metadata, result)
-                sampler_rewards = (
-                    metadata.task_rewards
-                    if metadata.task_rewards is not None
-                    else metadata.rewards
-                )
                 self.buffer.drop_group(
                     metadata.group_id,
                     "equal_reward",
                     self.max_dropped_groups_per_step,
                     already_buffered=False,
-                    rewards=sampler_rewards,
+                    rewards=equal_check_rewards,
                 )
                 continue
             if (
@@ -1237,13 +1575,16 @@ class RolloutBufferWorker(Worker):
         Metadata without a payload ref (the channel path) owns nothing to
         release from channels, but may still own on-disk image replay files.
         """
-        if result is not None:
-            from rlinf.utils.image_replay import (
-                cleanup_replay_dirs,
-                collect_result_replay_dirs,
-            )
+        from rlinf.utils.image_replay import (
+            cleanup_replay_dirs,
+            collect_result_replay_dirs,
+        )
 
-            cleanup_replay_dirs(collect_result_replay_dirs(result))
+        dirs_to_clean: set[str] = set(getattr(metadata, "replay_dirs", ()) or ())
+        if result is not None:
+            dirs_to_clean.update(str(p) for p in collect_result_replay_dirs(result))
+        if dirs_to_clean:
+            cleanup_replay_dirs(dirs_to_clean)
         ref = metadata.payload_ref
         if ref is None:
             return
@@ -1263,6 +1604,14 @@ class RolloutBufferWorker(Worker):
             "for the actor to consume the previous batch before releasing "
             "the next one."
         )
+        if self._rollout_channel is None:
+            # Async Ray RPCs for run_continuously() and the first
+            # release_batch() can arrive out of order when run_continuously()
+            # carries multiple channel proxy arguments.
+            try:
+                await asyncio.wait_for(self._get_channel_ready().wait(), timeout=30.0)
+            except asyncio.TimeoutError:
+                pass
         assert self._rollout_channel is not None, (
             "release_batch was called before run_continuously wired the "
             "rollout channel."
@@ -1382,7 +1731,13 @@ class RolloutBufferWorker(Worker):
             if isinstance(multi, dict):
                 for name, dl in self.buffer.task_dataloaders.items():
                     if name in multi:
-                        dl.load_state_dict(multi[name])
+                        try:
+                            dl.load_state_dict(multi[name])
+                        except Exception as exc:
+                            self.log_warning(
+                                f"Skipping incompatible dataloader state for task {name!r} "
+                                f"({exc}); restarting task dataloader from epoch start."
+                            )
             else:
                 self.log_warning(
                     f"Checkpoint {local_path} lacks multi_task_dataloaders state; "
@@ -1423,9 +1778,12 @@ class RolloutBufferWorker(Worker):
             collect_result_replay_dirs,
         )
 
-        replay_dirs: set = set()
+        replay_dirs: set[str] = set()
         for task in self.buffer.tasks.values():
-            for _metadata, buffered_result in task["buffer"].values():
-                replay_dirs.update(collect_result_replay_dirs(buffered_result))
+            for metadata, buffered_result in task["buffer"].values():
+                replay_dirs.update(getattr(metadata, "replay_dirs", ()) or ())
+                replay_dirs.update(
+                    str(p) for p in collect_result_replay_dirs(buffered_result)
+                )
         if replay_dirs:
             cleanup_replay_dirs(replay_dirs)

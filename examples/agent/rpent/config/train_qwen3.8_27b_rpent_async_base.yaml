@@ -56,8 +56,11 @@ agentloop:
   max_scored_tokens: 32768
   max_turns: 40
   max_turns_per_env:
+    robouniverse: 50
     robodojo: 60
     robopaint: 80
+  max_output_retries: 1
+  protocol_penalty: null
   interrupt_turn_on_timeout: false        # never cancel in-flight SGLang generation during collocated Megatron pauses
   mask_truncated_turn: false              # keep truncated turns in loss for -0.1 penalty
   process_reward_envs:
@@ -85,6 +88,7 @@ tools:
     store_images_on_disk: true  # persist BF16 pixel_refs on shared FS (cleaned per step) to avoid ChannelWorker Gloo/pickle bottleneck
     sleep_sim_pools_during_training: false
     max_actions_per_call: 4
+    max_parallel_read_calls: 1
     image_size: null  # null => unified per-env defaults (512x512 / 512x384 / 640x360)
 
 rollout:
@@ -98,7 +102,7 @@ rollout:
     torch_compile_max_bs: 64
     context_length: 65536
     mamba_full_memory_ratio: 0.65
-  tensor_parallel_size: 2
+  tensor_parallel_size: 4
   max_running_requests: 64
   cuda_graph_max_bs: 64
   env_vars:

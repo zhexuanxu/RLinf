@@ -62,6 +62,7 @@ class WorkerGroup(Generic[WorkerClsType]):
         self._worker_group_name = f"worker_group_{worker_cls.__name__}"
 
         self._workers: list[WorkerGroup.WorkerRank] = []
+        self._placements: list = []
         self._cluster = None
 
         self._group_size = None
@@ -87,6 +88,22 @@ class WorkerGroup(Generic[WorkerClsType]):
     def worker_info_list(self):
         """Get the list of workers in the group."""
         return self._workers
+
+    def get_node_rank(self, rank: int = 0) -> Optional[int]:
+        """Return the cluster node rank assigned to ``rank`` at launch time."""
+        placements = self._placements
+        if (
+            not placements
+            and self._placement_strategy is not None
+            and self._cluster is not None
+        ):
+            placements = self._placement_strategy.get_placement(
+                self._cluster, getattr(self, "_isolate_gpu", True)
+            )
+        for placement in placements:
+            if placement.rank == rank:
+                return int(placement.cluster_node_rank)
+        return None
 
     @classmethod
     def from_group_name(
@@ -221,6 +238,7 @@ class WorkerGroup(Generic[WorkerClsType]):
                 ray.get(worker_info.worker._close.remote())
             ray.kill(worker_info.worker)
         self._workers.clear()
+        self._placements.clear()
         self._cluster = None
         self._placement_strategy = None
         self._execution_ranks = None
@@ -230,6 +248,7 @@ class WorkerGroup(Generic[WorkerClsType]):
         placements = self._placement_strategy.get_placement(
             self._cluster, self._isolate_gpu
         )
+        self._placements = list(placements)
         master_addr = next(
             self._cluster.get_node_ip(p.cluster_node_rank)
             for p in placements
