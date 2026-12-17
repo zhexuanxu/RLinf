@@ -225,3 +225,114 @@ def test_rua_r1_reward_disables_protocol_penalty_fallback_and_allows_planner_com
         protocol_penalty=None,
     )
     assert res_trunc["reward"] == pytest.approx(-0.1)
+
+
+def test_rua_r1_env_scaling_1env_and_2env_65step_configs_preserve_stage1_recipe() -> None:
+    import math
+    from rlinf.agents.rpent.simulators import mixed_simulators
+    from rlinf.config import _uses_rpent_episode_budgets
+
+    with initialize_config_dir(version_base=None, config_dir=str(CONFIG_DIR)):
+        cfg_1env = compose(
+            config_name="train_qwen3.8_27b_rpent_async_grpo_stage1_1env_libero_rua_r1_128gpu"
+        )
+        cfg_2env = compose(
+            config_name="train_qwen3.8_27b_rpent_async_grpo_stage1_2env_libero_robodojo2_rua_r1_128gpu"
+        )
+        old_s1 = compose(
+            config_name="train_qwen3.8_27b_rpent_async_grpo_stage1_5env_80gpu"
+        )
+
+    for cfg in (cfg_1env, cfg_2env):
+        assert cfg.cluster.num_nodes == 16
+        assert cfg.cluster.component_placement.actor == "0-127"
+        assert cfg.cluster.component_placement.rollout == "0-127"
+        assert cfg.cluster.component_placement.agentloop == "0-127"
+        assert cfg.cluster.component_placement.reward == "0-127"
+        assert cfg.rollout.tensor_parallel_size == 4
+        assert cfg.rollout.router.max_idle_secs == 3600
+        assert cfg.session_server.enable is True
+
+        # Strictly from Base (no resume), 65 steps, save_interval=13 (13, 26, 39, 52, 65)
+        assert cfg.runner.resume_dir is None
+        assert cfg.runner.max_steps == 65
+        assert cfg.runner.save_interval == 13
+        assert cfg.data.rollout_batch_size == 128
+        assert cfg.algorithm.group_size == 8
+
+        # 100% identical Stage 1 algorithm, protocol & hyperparameters
+        assert cfg.actor.optim.lr == pytest.approx(1.0e-6)
+        assert cfg.actor.lr_sched.lr_warmup_iters == 0
+        assert cfg.actor.lr_sched.max_lr == pytest.approx(1.0e-6)
+        assert cfg.actor.lr_sched.min_lr == pytest.approx(0.0)
+        assert cfg.actor.lr_sched.lr_decay_style == "constant"
+        assert cfg.actor.lr_sched.lr_decay_iters == 280 == old_s1.actor.lr_sched.lr_decay_iters
+
+        assert cfg.tools.rpent.max_parallel_read_calls == 1
+        assert cfg.tools.rpent.max_actions_per_call == 4
+        assert cfg.tools.rpent.open_timeout_s == 600
+        assert cfg.agentloop.history_compaction.keep_messages == 6
+        assert cfg.agentloop.history_compaction.keep_recent_images == 2
+        assert cfg.agentloop.history_compaction.keep_recent_thinking == 2
+        assert cfg.agentloop.protocol_penalty is None
+        assert cfg.agentloop.max_output_retries == 1
+        assert cfg.agentloop.length_penalty_soft_tokens == 3072
+        assert cfg.agentloop.length_penalty_max_tokens == 8192
+        assert cfg.agentloop.length_penalty_coef == pytest.approx(0.15)
+        assert cfg.agentloop.truncation_penalty == pytest.approx(-0.1)
+        assert list(cfg.agentloop.process_reward_envs) == ["robodojo", "robolab"]
+        assert cfg.agentloop.process_reward_cap == pytest.approx(0.5)
+        assert cfg.rollout_buffer.difficulty_sampler.enabled is False
+
+        # Active-episode refill high-throughput mode
+        assert cfg.rollout_buffer.get("max_inflight_groups") is None
+        assert cfg.rollout_buffer.get("max_inflight_per_task") is None
+        assert _uses_rpent_episode_budgets(cfg) is True
+        assert cfg.rollout_buffer.max_buffered_groups == 576
+        assert cfg.rollout_buffer.max_ready_buffer_factor == pytest.approx(1.3)
+
+    # Run A (1-Env LIBERO-only)
+    assert (
+        cfg_1env.runner.experiment_name
+        == "rpent-qwen3.8-27b-async-grpo-stage1-1env-libero-rua-r1-128gpu-step65"
+    )
+    assert cfg_1env.data.sampling_batch_size == 192
+    assert set(cfg_1env.env.rpent.keys()) == {"libero"}
+    assert cfg_1env.env.rpent.libero.train_data_paths == old_s1.env.rpent.libero.train_data_paths
+    assert cfg_1env.env.rpent.libero.rollout_episodes == 1024 == 128 * 8
+    assert cfg_1env.env.rpent.libero.sampling_episodes == 1536 == 192 * 8 <= 1632 - 96
+    assert dict(cfg_1env.rollout_buffer.min_groups_per_task) == {"libero": 128}
+    assert dict(cfg_1env.rollout_buffer.max_groups_per_task) == {"libero": 128}
+    assert dict(cfg_1env.rollout_buffer.max_buffered_per_task) == {"libero": 512}
+    assert 512 >= math.ceil(1.5 * 192) + math.ceil(1.3 * 128)
+    sims_1env = mixed_simulators(cfg_1env)
+    assert set(sims_1env.keys()) == {"libero"}
+    assert sims_1env["libero"].rollout_groups == 128
+    assert sims_1env["libero"].sampling_groups == 192
+
+    # Run B (2-Env LIBERO + PEAR RoboDojo-2Tasks ~65%:35%)
+    assert (
+        cfg_2env.runner.experiment_name
+        == "rpent-qwen3.8-27b-async-grpo-stage1-2env-libero-robodojo2-rua-r1-128gpu-step65"
+    )
+    assert cfg_2env.data.sampling_batch_size == 148 == (960 + 224) // 8
+    assert set(cfg_2env.env.rpent.keys()) == {"libero", "robodojo"}
+    assert cfg_2env.env.rpent.libero.train_data_paths == old_s1.env.rpent.libero.train_data_paths
+    assert str(cfg_2env.env.rpent.robodojo.train_data_paths).endswith(
+        "/robodojo/pear_pickup_align_no_eval_overlap.jsonl"
+    )
+    assert cfg_2env.env.rpent.libero.rollout_episodes == 512 == 64 * 8
+    assert cfg_2env.env.rpent.libero.sampling_episodes == 960 == 120 * 8 <= 1632
+    assert cfg_2env.env.rpent.robodojo.rollout_episodes == 304 == 38 * 8
+    assert cfg_2env.env.rpent.robodojo.sampling_episodes == 224 == 28 * 8 <= 248 - 24
+    assert dict(cfg_2env.rollout_buffer.min_groups_per_task) == {"libero": 64, "robodojo": 38}
+    assert dict(cfg_2env.rollout_buffer.max_groups_per_task) == {"libero": 90, "robodojo": 64}
+    assert dict(cfg_2env.rollout_buffer.max_buffered_per_task) == {"libero": 320, "robodojo": 192}
+    assert 90 + 38 >= 128 and 64 + 64 >= 128
+    assert 320 >= math.ceil(1.5 * 120) + math.ceil(1.3 * 90)
+    assert 192 >= math.ceil(1.5 * 28) + math.ceil(1.3 * 64)
+    assert 320 + 192 == 512 <= 576
+    sims_2env = mixed_simulators(cfg_2env)
+    assert set(sims_2env.keys()) == {"libero", "robodojo"}
+    assert sims_2env["libero"].rollout_groups == 64 and sims_2env["libero"].sampling_groups == 120
+    assert sims_2env["robodojo"].rollout_groups == 38 and sims_2env["robodojo"].sampling_groups == 28
