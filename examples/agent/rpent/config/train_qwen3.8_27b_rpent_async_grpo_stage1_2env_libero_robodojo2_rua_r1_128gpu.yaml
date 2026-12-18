@@ -1,5 +1,5 @@
 # RUA-R1 Iso-Compute Environment Scaling Ablation — Run B (2-Env: LIBERO + RoboDojo-2Tasks ~65%:35%, 65 Steps from Qwen3.8-27B Base):
-# 128 RL GPUs (h1..h16, 32x TP=4 SGLang / TP=4 CP=2 DP=16 Megatron) + 8 Env Nodes (1,632 LIBERO workers + 248 RoboDojo workers)
+# 128 RL GPUs (h1..h16, 32x TP=4 SGLang / TP=4 CP=2 DP=16 Megatron) + 8 Env Nodes (7+1 layout: 1,170 LIBERO workers + 336 RoboDojo workers @ 8w/GPU)
 #
 # Preserves 100% of the original Stage 1 (train_qwen3.8_27b_rpent_async_grpo_stage1_5env_80gpu.yaml / train_qwen3.8_27b_rpent_async_base.yaml)
 # algorithm, protocol, and hyperparameters:
@@ -12,9 +12,9 @@
 #   - Active-episode refill high-throughput mode (no max_inflight_groups / max_inflight_per_task, max_ready_buffer_factor: 1.3)
 #
 # 2-Env Quotas (~65% LIBERO : ~35% PEAR RoboDojo general_pickup + align_blocks 318 zero-eval-overlap tasks):
-#   - libero  : min 64 / max 90 | rollout_ep 512 (64x8) / sampling_ep 960 (120x8 <= 1,632w)    | max_buf 320 (>= 297)
-#   - robodojo: min 38 / max 64 | rollout_ep 304 (38x8) / sampling_ep 224 (28x8 <= 248w - 24)  | max_buf 192 (>= 126)
-#   Totals: sum(min)=102 <= 128 (26g elastic), 90+38=128 & 64+64=128 (zero deadlock), sampling_batch_size=148 (1184/8), sum(max_buf)=512 <= 576
+#   - libero  : min 64 / max 90 | rollout_ep 512 (64x8) / sampling_ep 960 (120x8 <= 1,170w)    | max_buf 320 (>= 297)
+#   - robodojo: min 38 / max 64 | rollout_ep 304 (38x8) / sampling_ep 320 ( 40x8 <= 336w - 16) | max_buf 224 (>= 144)
+#   Totals: sum(min)=102 <= 128 (26g elastic), 90+38=128 & 64+64=128 (zero deadlock), sampling_batch_size=160 (1280/8), sum(max_buf)=544 <= 640
 defaults:
   - train_qwen3.8_27b_rpent_async_base
   - rpent_infra: sgl0522_session_mtp
@@ -50,7 +50,7 @@ rollout:
 
 data:
   rollout_batch_size: 128
-  sampling_batch_size: 148
+  sampling_batch_size: 160
 
 tools:
   rpent:
@@ -64,15 +64,15 @@ stage1_2env_libero_robodojo2_rua_r1_128gpu_pools:
     endpoint: ${oc.env:LIBERO_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28561}
     train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/libero/train.jsonl
     rollout_episodes: 512     # min floor: 64 groups x 8 episodes
-    sampling_episodes: 960    # 120 groups x 8 <= 1,632 physical workers (204w/node x 8 nodes, GPUs [5,6,7])
+    sampling_episodes: 960    # 120 groups x 8 <= 1,170 physical workers (7x130w on GPU [7] + 260w on henv_1 GPUs [5,6,7])
   robodojo:
     endpoint: ${oc.env:ROBODOJO_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28563}
     train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robodojo/pear_pickup_align_no_eval_overlap.jsonl
     rollout_episodes: 304     # min floor: 38 groups x 8 episodes
-    sampling_episodes: 224    # 28 groups x 8 <= 248 physical workers - 24 (7 backends x 8w/GPU, GPUs [0..4] isolated)
+    sampling_episodes: 320    # 40 groups x 8 <= 336 physical workers - 16 (42 healthy Vulkan GPUs x 8w/GPU across 7 backends)
 
 rollout_buffer:
-  max_buffered_groups: 576
+  max_buffered_groups: 640
   max_ready_buffer_factor: 1.3
   min_groups_per_task:
     libero: 64
@@ -82,6 +82,6 @@ rollout_buffer:
     robodojo: 64
   max_buffered_per_task:
     libero: 320
-    robodojo: 192
+    robodojo: 224
   difficulty_sampler:
     enabled: false

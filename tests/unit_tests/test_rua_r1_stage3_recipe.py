@@ -288,7 +288,6 @@ def test_rua_r1_env_scaling_1env_and_2env_65step_configs_preserve_stage1_recipe(
         assert cfg.rollout_buffer.get("max_inflight_groups") is None
         assert cfg.rollout_buffer.get("max_inflight_per_task") is None
         assert _uses_rpent_episode_budgets(cfg) is True
-        assert cfg.rollout_buffer.max_buffered_groups == 576
         assert cfg.rollout_buffer.max_ready_buffer_factor == pytest.approx(1.3)
 
     # Run A (1-Env LIBERO-only)
@@ -296,6 +295,7 @@ def test_rua_r1_env_scaling_1env_and_2env_65step_configs_preserve_stage1_recipe(
         cfg_1env.runner.experiment_name
         == "rpent-qwen3.8-27b-async-grpo-stage1-1env-libero-rua-r1-128gpu-step65"
     )
+    assert cfg_1env.rollout_buffer.max_buffered_groups == 576
     assert cfg_1env.data.sampling_batch_size == 192
     assert set(cfg_1env.env.rpent.keys()) == {"libero"}
     assert cfg_1env.env.rpent.libero.train_data_paths == old_s1.env.rpent.libero.train_data_paths
@@ -310,29 +310,30 @@ def test_rua_r1_env_scaling_1env_and_2env_65step_configs_preserve_stage1_recipe(
     assert sims_1env["libero"].rollout_groups == 128
     assert sims_1env["libero"].sampling_groups == 192
 
-    # Run B (2-Env LIBERO + PEAR RoboDojo-2Tasks ~65%:35%)
+    # Run B (2-Env LIBERO + PEAR RoboDojo-2Tasks ~65%:35%, 7+1 layout: 1,170w LIBERO + 336w RoboDojo)
     assert (
         cfg_2env.runner.experiment_name
         == "rpent-qwen3.8-27b-async-grpo-stage1-2env-libero-robodojo2-rua-r1-128gpu-step65"
     )
-    assert cfg_2env.data.sampling_batch_size == 148 == (960 + 224) // 8
+    assert cfg_2env.rollout_buffer.max_buffered_groups == 640
+    assert cfg_2env.data.sampling_batch_size == 160 == (960 + 320) // 8
     assert set(cfg_2env.env.rpent.keys()) == {"libero", "robodojo"}
     assert cfg_2env.env.rpent.libero.train_data_paths == old_s1.env.rpent.libero.train_data_paths
     assert str(cfg_2env.env.rpent.robodojo.train_data_paths).endswith(
         "/robodojo/pear_pickup_align_no_eval_overlap.jsonl"
     )
     assert cfg_2env.env.rpent.libero.rollout_episodes == 512 == 64 * 8
-    assert cfg_2env.env.rpent.libero.sampling_episodes == 960 == 120 * 8 <= 1632
+    assert cfg_2env.env.rpent.libero.sampling_episodes == 960 == 120 * 8 <= 1170
     assert cfg_2env.env.rpent.robodojo.rollout_episodes == 304 == 38 * 8
-    assert cfg_2env.env.rpent.robodojo.sampling_episodes == 224 == 28 * 8 <= 248 - 24
+    assert cfg_2env.env.rpent.robodojo.sampling_episodes == 320 == 40 * 8 <= 336 - 16
     assert dict(cfg_2env.rollout_buffer.min_groups_per_task) == {"libero": 64, "robodojo": 38}
     assert dict(cfg_2env.rollout_buffer.max_groups_per_task) == {"libero": 90, "robodojo": 64}
-    assert dict(cfg_2env.rollout_buffer.max_buffered_per_task) == {"libero": 320, "robodojo": 192}
+    assert dict(cfg_2env.rollout_buffer.max_buffered_per_task) == {"libero": 320, "robodojo": 224}
     assert 90 + 38 >= 128 and 64 + 64 >= 128
     assert 320 >= math.ceil(1.5 * 120) + math.ceil(1.3 * 90)
-    assert 192 >= math.ceil(1.5 * 28) + math.ceil(1.3 * 64)
-    assert 320 + 192 == 512 <= 576
+    assert 224 >= math.ceil(1.5 * 40) + math.ceil(1.3 * 64)
+    assert 320 + 224 == 544 <= 640
     sims_2env = mixed_simulators(cfg_2env)
     assert set(sims_2env.keys()) == {"libero", "robodojo"}
     assert sims_2env["libero"].rollout_groups == 64 and sims_2env["libero"].sampling_groups == 120
-    assert sims_2env["robodojo"].rollout_groups == 38 and sims_2env["robodojo"].sampling_groups == 28
+    assert sims_2env["robodojo"].rollout_groups == 38 and sims_2env["robodojo"].sampling_groups == 40
